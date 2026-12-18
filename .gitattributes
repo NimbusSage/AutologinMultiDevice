@@ -1,0 +1,5 @@
+# Normalize line endings so the userscript behaves the same on every platform
+* text=auto eol=lf
+
+# Vendored third-party code is kept verbatim
+dev/vendor/crypto-js.min.js -diff linguist-vendored
