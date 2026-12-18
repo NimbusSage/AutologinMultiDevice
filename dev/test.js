@@ -74,16 +74,27 @@ function loadCryptoModule() {
 
 let passed = 0;
 let failed = 0;
+const pendingTests = [];
 
 function test(name, fn) {
-    try {
-        fn();
+    const pass = () => {
         passed++;
         console.log('PASS ' + name);
-    } catch (e) {
+    };
+    const fail = (e) => {
         failed++;
         console.log('FAIL ' + name);
         console.log('     ' + String(e.message).split('\n')[0]);
+    };
+    try {
+        const result = fn();
+        if (result && typeof result.then === 'function') {
+            pendingTests.push(result.then(pass, fail));
+            return;
+        }
+        pass();
+    } catch (e) {
+        fail(e);
     }
 }
 
@@ -222,7 +233,91 @@ test('crypto: vendored CryptoJS in the userscript matches dev/vendor copy', () =
 });
 
 // ---------------------------------------------------------------------------
+// Alert override - declaration ordering (TDZ)
+// ---------------------------------------------------------------------------
+test('alert override: networkActive is declared before the override reads it', () => {
+    const declaration = source.indexOf('let networkActive');
+    const alertOverride = source.indexOf('window.alert = function');
+    assert.notStrictEqual(declaration, -1, 'networkActive declaration not found');
+    assert.notStrictEqual(alertOverride, -1, 'alert override not found');
+    assert.ok(declaration < alertOverride,
+        'networkActive must be declared before window.alert is overridden (TDZ hazard)');
+});
 
-console.log('');
-console.log(passed + ' passed, ' + failed + ' failed');
-process.exit(failed === 0 ? 0 : 1);
+// ---------------------------------------------------------------------------
+// setupSwOSXHRInterception - idempotence guard ordering
+// ---------------------------------------------------------------------------
+test('swos: a non-SwOS page does not consume the idempotence guard', () => {
+    function XHR() { }
+    XHR.prototype.open = function () { };
+    XHR.prototype.send = function () { };
+    const originalOpen = XHR.prototype.open;
+
+    const page = {
+        document: { documentElement: { innerHTML: '<html><body>router</body></html>' }, title: '' },
+        window: { location: { pathname: '/', href: 'http://10.0.0.1/', origin: 'http://10.0.0.1' } }
+    };
+
+    const setup = loadHelper('setupSwOSXHRInterception', {
+        document: page.document,
+        window: page.window,
+        XMLHttpRequest: XHR,
+        isCurrentSubnetEnabled: () => true,
+        debugLog: () => { },
+        GM_getValue: () => new Promise(() => { })
+    });
+
+    setup();
+    assert.strictEqual(page.window.__autologinSwosPatched, undefined,
+        'non-SwOS evaluation must not set the guard');
+
+    // The page now looks like SwOS: a later install in the same document must still work.
+    page.document.title = 'MikroTik SwOS';
+    page.document.documentElement.innerHTML = '<html><div id="logo">MikroTik SwOS</div></html>';
+    setup();
+    assert.strictEqual(page.window.__autologinSwosPatched, true,
+        'SwOS evaluation must install the interceptor');
+    assert.notStrictEqual(XHR.prototype.open, originalOpen,
+        'XHR.open must be patched');
+    const patchedOpen = XHR.prototype.open;
+
+    setup();
+    assert.strictEqual(XHR.prototype.open, patchedOpen, 'second SwOS evaluation must not patch again');
+});
+
+// ---------------------------------------------------------------------------
+// SecureStorage - envelope metadata
+// ---------------------------------------------------------------------------
+test('secure storage: envelopes carry no stale salt/iterations metadata', async () => {
+    const masterConfig = { enabled: true, v: 2, salt: SALT, iterations: 1000, verifier: 'x' };
+    let stored = null;
+
+    const context = vm.createContext({
+        console,
+        CryptoModule,
+        SessionManager: { getSessionKey: async () => null },
+        CredentialCache: { get: async () => null, set: async () => { } },
+        GM_getValue: async (key, fallback) => (key === 'autologin_master_config' ? masterConfig : fallback),
+        GM_setValue: async (key, value) => { stored = value; },
+        MASTER_CONFIG_KEY: 'autologin_master_config',
+        PBKDF2_LEGACY_ITERATIONS: 1000,
+        debugLog: () => { }
+    });
+    vm.runInContext(extractConstObject(source, 'SecureStorage'), context);
+    const SecureStorage = vm.runInContext('SecureStorage', context);
+
+    await SecureStorage.set('test_key', SECRET_DATA, KEY);
+
+    assert.strictEqual(stored._encrypted, true);
+    assert.strictEqual('salt' in stored, false, 'envelope must not duplicate the master config salt');
+    assert.strictEqual('iterations' in stored, false, 'envelope must not duplicate the master config iterations');
+    assert.strictEqual(JSON.stringify(CryptoModule.decrypt(stored, KEY)), JSON.stringify(SECRET_DATA));
+});
+
+// ---------------------------------------------------------------------------
+
+Promise.all(pendingTests).then(() => {
+    console.log('');
+    console.log(passed + ' passed, ' + failed + ' failed');
+    process.exit(failed === 0 ? 0 : 1);
+});

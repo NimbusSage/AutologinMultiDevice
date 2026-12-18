@@ -54,6 +54,10 @@
         debugLog = DEBUG ? console.log.bind(console) : () => { };
     }
 
+    // Declared before the alert override below reads it - a `let` declared later
+    // would put the override in the temporal dead zone during script init.
+    let networkActive = false; // True only once the current page passed the subnet/hostname gate
+
     // Override window.alert to handle VSol ONU captcha error popups and Baicells password errors automatically
     // Scope: only suppress alerts while AutoLogin is active on a configured network; everywhere else
     // alert() behaves exactly like the browser's.
@@ -780,10 +784,10 @@
 
             const encrypted = CryptoModule.encrypt(value, sessionKey);
 
+            // The master config owns the salt and work factor; the envelope only
+            // needs the ciphertext and MAC. Readers derive the key from the config.
             await GM_setValue(key, Object.assign({}, encrypted, {
-                _encrypted: true,
-                salt: config.salt,
-                iterations: config.iterations || PBKDF2_LEGACY_ITERATIONS
+                _encrypted: true
             }));
 
             return true;
@@ -1377,7 +1381,6 @@
     let configNeededNotificationShown = false;
     let subnetNotificationShown = false;
     let swosDetectedEarly = false; // Track if SwOS was detected by early interceptor
-    let networkActive = false; // True only once the current page passed the subnet/hostname gate
 
     // Initialize subnet config on first run (needed before the early SwOS gate below)
     initializeSubnetConfig();
@@ -1392,13 +1395,6 @@
             debugLog('⏭️ SwOS interceptor: page is outside configured networks - skipping');
             return;
         }
-
-        // Idempotence guard - never patch the XHR prototype twice
-        if (window.__autologinSwosPatched) {
-            debugLog('⏭️ SwOS interceptor: already installed - skipping');
-            return;
-        }
-        window.__autologinSwosPatched = true;
 
         // Check if this looks like a SwOS page (check URL and HTML content)
         // At document-start, title might not be set, so check HTML source
@@ -1415,6 +1411,15 @@
         if (!isLikelySwOS) {
             return; // Not SwOS, skip interception
         }
+
+        // Idempotence guard - never patch the XHR prototype twice. Set it only after
+        // the SwOS check, so a non-SwOS first evaluation cannot block a later install
+        // in the same document.
+        if (window.__autologinSwosPatched) {
+            debugLog('⏭️ SwOS interceptor: already installed - skipping');
+            return;
+        }
+        window.__autologinSwosPatched = true;
 
         debugLog('🔍 Possible SwOS detected - setting up early XHR interception');
 
