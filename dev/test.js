@@ -315,6 +315,137 @@ test('secure storage: envelopes carry no stale salt/iterations metadata', async 
 });
 
 // ---------------------------------------------------------------------------
+// Credential sharing - encrypted export/import
+// ---------------------------------------------------------------------------
+function loadShareModule() {
+    const context = vm.createContext({ console, CryptoModule, CryptoJS });
+    vm.runInContext(extractConstObject(source, 'ShareFormat'), context);
+    // Keep the suite fast: exercise the checks with a low work factor instead
+    // of the production 310k PBKDF2 iterations.
+    vm.runInContext('ShareFormat.MIN_ITERATIONS = 1000;', context);
+    vm.runInContext('const CREDENTIAL_KEYS = ' + JSON.stringify(['LinksysVelop', 'UBNT_INFRA', 'Cisco']) + ';', context);
+    vm.runInContext('const PBKDF2_ITERATIONS = 1000;', context);
+    for (const name of [
+        'normalizeSharePassphrase', 'generateSharePassphrase', 'buildShareFile',
+        'parseShareFile', 'decryptShareFile', 'validateSharePayload', 'mergeCredentialSet'
+    ]) {
+        vm.runInContext(extractFunction(source, name), context);
+    }
+    return vm.runInContext('({ normalizeSharePassphrase, generateSharePassphrase, buildShareFile, parseShareFile, decryptShareFile, validateSharePayload, mergeCredentialSet })', context);
+}
+
+let shareModule = null;
+function getShare() {
+    if (!shareModule) shareModule = loadShareModule();
+    return shareModule;
+}
+
+function shareFixture() {
+    const Share = getShare();
+    return {
+        Share,
+        passphrase: Share.generateSharePassphrase(),
+        devices: {
+            UBNT_INFRA: { username: 'ubnt', passwords: ['alpha'], pairs: [{ username: 'ops', password: 'beta' }] },
+            LinksysVelop: { username: 'admin', passwords: [], pairs: [], smartwifi: { email: 'a@b.c', password: 'cloud' } }
+        }
+    };
+}
+
+test('share: generated passphrase is 125 bits of unambiguous characters', () => {
+    const { Share } = shareFixture();
+    const raw = Share.normalizeSharePassphrase(Share.generateSharePassphrase());
+    assert.strictEqual(raw.length, 25);
+    assert.ok(/^[2-9A-HJ-NP-Z]{25}$/.test(raw), 'unexpected passphrase alphabet: ' + raw);
+    assert.notStrictEqual(Share.generateSharePassphrase(), Share.generateSharePassphrase());
+});
+
+test('share: round-trips selected devices', () => {
+    const { Share, passphrase, devices } = shareFixture();
+    const file = Share.buildShareFile(devices, passphrase, '0.21.0');
+    const parsed = Share.parseShareFile(JSON.stringify(file));
+    // Import normalizes case and separators.
+    const payload = Share.decryptShareFile(parsed, passphrase.toLowerCase());
+    assert.strictEqual(Object.keys(payload.devices).sort().join(','), 'LinksysVelop,UBNT_INFRA');
+    assert.strictEqual(JSON.stringify(payload.devices.UBNT_INFRA), JSON.stringify(devices.UBNT_INFRA));
+    assert.strictEqual(JSON.stringify(payload.devices.LinksysVelop.smartwifi), JSON.stringify(devices.LinksysVelop.smartwifi));
+});
+
+test('share SECURITY: wrong passphrase fails', () => {
+    const { Share, passphrase, devices } = shareFixture();
+    const parsed = Share.parseShareFile(JSON.stringify(Share.buildShareFile(devices, passphrase, '0.21.0')));
+    assert.throws(() => Share.decryptShareFile(parsed, 'WRONG-PASSPHRASE-12345'), /Wrong passphrase or corrupted file/);
+});
+
+test('share SECURITY: tampered payload fails', () => {
+    const { Share, passphrase, devices } = shareFixture();
+    const file = Share.buildShareFile(devices, passphrase, '0.21.0');
+    const raw = Buffer.from(file.payload.ct, 'base64');
+    raw[0] ^= 0xff;
+    file.payload.ct = raw.toString('base64');
+    const parsed = Share.parseShareFile(JSON.stringify(file));
+    assert.throws(() => Share.decryptShareFile(parsed, passphrase), /Wrong passphrase or corrupted file/);
+});
+
+test('share SECURITY: outer file leaks no device names or secrets', () => {
+    const { Share, passphrase, devices } = shareFixture();
+    const file = Share.buildShareFile(devices, passphrase, '0.21.0');
+    const outer = JSON.stringify({ format: file.format, version: file.version, kdf: file.kdf, payload: file.payload });
+    for (const text of ['UBNT_INFRA', 'LinksysVelop', 'alpha', 'beta', 'cloud', 'ubnt', 'a@b.c']) {
+        assert.strictEqual(outer.includes(text), false, 'outer file leaked: ' + text);
+    }
+});
+
+test('share SECURITY: rejects unknown device keys and malformed entries', () => {
+    const { Share } = shareFixture();
+    const payload = {
+        format: 'autologin-export-payload',
+        version: 1,
+        exportedAt: '',
+        scriptVersion: 'x',
+        devices: {
+            Evil: { username: 'x', passwords: ['p'], pairs: [] },
+            Cisco: {
+                username: 'admin',
+                passwords: ['ok', 42, ''],
+                pairs: [{ username: 'u', password: 'p' }, { username: 1, password: 'p' }]
+            }
+        }
+    };
+    const clean = Share.validateSharePayload(payload);
+    assert.strictEqual(Object.keys(clean.devices).join(','), 'Cisco');
+    assert.strictEqual(clean.devices.Cisco.passwords.join(','), 'ok');
+    assert.strictEqual(clean.devices.Cisco.pairs.length, 1);
+});
+
+test('share SECURITY: rejects absurd KDF work factors', () => {
+    const { Share, passphrase, devices } = shareFixture();
+    const file = Share.buildShareFile(devices, passphrase, '0.21.0');
+    file.kdf.iterations = 1000000000;
+    assert.throws(() => Share.parseShareFile(JSON.stringify(file)), /unsupported encryption settings/);
+    file.kdf.iterations = 1;
+    assert.throws(() => Share.parseShareFile(JSON.stringify(file)), /unsupported encryption settings/);
+});
+
+test('share: rejects a file from a newer version', () => {
+    const { Share, passphrase, devices } = shareFixture();
+    const file = Share.buildShareFile(devices, passphrase, '0.21.0');
+    file.version = 2;
+    assert.throws(() => Share.parseShareFile(JSON.stringify(file)), /newer AutoLogin version/);
+});
+
+test('share: merge dedupes and preserves local credentials', () => {
+    const { Share } = shareFixture();
+    const existing = { username: 'local', passwords: ['one'], pairs: [{ username: 'a', password: 'b' }] };
+    const incoming = { username: 'remote', passwords: ['one', 'two'], pairs: [{ username: 'a', password: 'b' }, { username: 'c', password: 'd' }] };
+    const result = Share.mergeCredentialSet(existing, incoming);
+    assert.strictEqual(result.data.username, 'local');
+    assert.strictEqual(result.data.passwords.join(','), 'one,two');
+    assert.strictEqual(result.data.pairs.length, 2);
+    assert.strictEqual(result.changed, true);
+});
+
+// ---------------------------------------------------------------------------
 
 Promise.all(pendingTests).then(() => {
     console.log('');

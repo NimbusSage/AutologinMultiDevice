@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AutoLogin - Multi-Device
 // @description  Autologin for many different devices / controllers
-// @version      0.20.0
+// @version      0.21.0
 // @match        https://*/*
 // @match        http://*/*
 // @grant        GM_notification
@@ -793,6 +793,313 @@
             return true;
         }
     };
+
+    // ========================================
+    // CREDENTIAL SHARING: encrypted import / export
+    // ========================================
+    const ShareFormat = {
+        FORMAT: 'autologin-export',
+        PAYLOAD_FORMAT: 'autologin-export-payload',
+        VERSION: 1,
+        KDF_NAME: 'PBKDF2-HMAC-SHA256',
+        MIN_ITERATIONS: 100000,
+        MAX_ITERATIONS: 1000000,
+        MAX_FILE_CHARS: 5 * 1024 * 1024,
+        MAX_TEXT_LENGTH: 4096,
+        MAX_PASSWORDS: 200,
+        MAX_PAIRS: 500,
+        PASSPHRASE_ALPHABET: '23456789ABCDEFGHJKLMNPQRSTUVWXYZ',
+        PASSPHRASE_LENGTH: 25
+    };
+
+    // Strip display separators and normalize case so a passphrase pasted from
+    // chat still works if the sender's client changed its formatting.
+    function normalizeSharePassphrase(passphrase) {
+        return String(passphrase || '').replace(/[\s-]/g, '').toUpperCase();
+    }
+
+    // 25 characters from a 32-character alphabet = 125 bits of entropy.
+    function generateSharePassphrase() {
+        const alphabet = ShareFormat.PASSPHRASE_ALPHABET;
+        const words = CryptoJS.lib.WordArray.random(ShareFormat.PASSPHRASE_LENGTH).words;
+        let raw = '';
+        for (let i = 0; i < ShareFormat.PASSPHRASE_LENGTH; i++) {
+            const byte = (words[i >>> 2] >>> (24 - (i % 4) * 8)) & 0xff;
+            raw += alphabet[byte % alphabet.length];
+        }
+        return raw.match(/.{1,5}/g).join('-');
+    }
+
+    // Encrypt a device map for sharing. The outer file keeps only what the
+    // recipient needs to derive the key; everything else stays inside the MAC.
+    function buildShareFile(devices, passphrase, scriptVersion) {
+        const salt = CryptoModule.generateSalt();
+        const iterations = PBKDF2_ITERATIONS;
+        const keyMaterial = CryptoModule.deriveKey(normalizeSharePassphrase(passphrase), salt, iterations);
+        const payload = {
+            format: ShareFormat.PAYLOAD_FORMAT,
+            version: ShareFormat.VERSION,
+            exportedAt: new Date().toISOString(),
+            scriptVersion: scriptVersion || 'unknown',
+            devices: devices
+        };
+        return {
+            format: ShareFormat.FORMAT,
+            version: ShareFormat.VERSION,
+            kdf: { name: ShareFormat.KDF_NAME, iterations: iterations, salt: salt },
+            payload: CryptoModule.encrypt(payload, keyMaterial)
+        };
+    }
+
+    // Parse and sanity-check the outer (unencrypted) file structure.
+    function parseShareFile(text) {
+        if (typeof text !== 'string' || !text) {
+            throw new Error('The selected file is empty.');
+        }
+        if (text.length > ShareFormat.MAX_FILE_CHARS) {
+            throw new Error('This file is too large to be an AutoLogin export.');
+        }
+        let file;
+        try {
+            file = JSON.parse(text);
+        } catch (e) {
+            throw new Error('This is not a valid AutoLogin export file.');
+        }
+        if (!file || typeof file !== 'object' || file.format !== ShareFormat.FORMAT) {
+            throw new Error('This is not an AutoLogin export file.');
+        }
+        if (!Number.isInteger(file.version) || file.version < 1) {
+            throw new Error('This export file has an invalid version.');
+        }
+        if (file.version > ShareFormat.VERSION) {
+            throw new Error('This export was made by a newer AutoLogin version. Update the script and try again.');
+        }
+        const kdf = file.kdf;
+        if (!kdf || kdf.name !== ShareFormat.KDF_NAME || typeof kdf.salt !== 'string' || !kdf.salt ||
+            kdf.salt.length > 128 ||
+            !Number.isInteger(kdf.iterations) || kdf.iterations < ShareFormat.MIN_ITERATIONS ||
+            kdf.iterations > ShareFormat.MAX_ITERATIONS) {
+            throw new Error('This export file uses unsupported encryption settings.');
+        }
+        const payload = file.payload;
+        if (!payload || payload.v !== 2 || typeof payload.ct !== 'string' ||
+            typeof payload.iv !== 'string' || typeof payload.mac !== 'string') {
+            throw new Error('This export file is missing its encrypted data.');
+        }
+        return file;
+    }
+
+    // Decrypt and validate an export file. Wrong passphrase and corruption
+    // intentionally produce the same message so nothing acts as an oracle.
+    function decryptShareFile(file, passphrase) {
+        const normalized = normalizeSharePassphrase(passphrase);
+        if (!normalized) {
+            throw new Error('Enter the one-time passphrase.');
+        }
+        const keyMaterial = CryptoModule.deriveKey(normalized, file.kdf.salt, file.kdf.iterations);
+        let payload;
+        try {
+            payload = CryptoModule.decrypt(file.payload, keyMaterial);
+        } catch (e) {
+            throw new Error('Wrong passphrase or corrupted file.');
+        }
+        return validateSharePayload(payload);
+    }
+
+    // Strictly re-shape decrypted data: only known device keys, only strings,
+    // with caps on every array and length so a malicious file cannot bloat or
+    // pollute storage. Unknown fields are dropped, never copied.
+    function validateSharePayload(payload) {
+        if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+            throw new Error('The decrypted export data is not valid.');
+        }
+        if (payload.format !== ShareFormat.PAYLOAD_FORMAT || payload.version !== ShareFormat.VERSION) {
+            throw new Error('Unsupported export data version.');
+        }
+        if (!payload.devices || typeof payload.devices !== 'object' || Array.isArray(payload.devices)) {
+            throw new Error('The export contains no device credentials.');
+        }
+
+        const maxText = ShareFormat.MAX_TEXT_LENGTH;
+        const devices = {};
+
+        for (const key of CREDENTIAL_KEYS) {
+            const entry = payload.devices[key];
+            if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+
+            const username = typeof entry.username === 'string' && entry.username.length <= maxText ? entry.username : '';
+            const passwords = Array.isArray(entry.passwords)
+                ? entry.passwords.filter(p => typeof p === 'string' && p.length > 0 && p.length <= maxText).slice(0, ShareFormat.MAX_PASSWORDS)
+                : [];
+            const pairs = Array.isArray(entry.pairs)
+                ? entry.pairs
+                    .filter(p => p && typeof p.username === 'string' && typeof p.password === 'string' &&
+                        p.username.length <= maxText && p.password.length <= maxText)
+                    .map(p => ({ username: p.username, password: p.password }))
+                    .slice(0, ShareFormat.MAX_PAIRS)
+                : [];
+
+            let smartwifi = null;
+            if (key === 'LinksysVelop' && entry.smartwifi && typeof entry.smartwifi === 'object') {
+                const email = typeof entry.smartwifi.email === 'string' && entry.smartwifi.email.length <= maxText ? entry.smartwifi.email : '';
+                const password = typeof entry.smartwifi.password === 'string' && entry.smartwifi.password.length <= maxText ? entry.smartwifi.password : '';
+                if (email || password) smartwifi = { email: email, password: password };
+            }
+
+            if (username || passwords.length || pairs.length || smartwifi) {
+                devices[key] = { username: username, passwords: passwords, pairs: pairs };
+                if (smartwifi) devices[key].smartwifi = smartwifi;
+            }
+        }
+
+        if (!Object.keys(devices).length) {
+            throw new Error('The export contains no usable device credentials.');
+        }
+
+        return {
+            format: payload.format,
+            version: payload.version,
+            exportedAt: typeof payload.exportedAt === 'string' ? payload.exportedAt.slice(0, 64) : '',
+            scriptVersion: typeof payload.scriptVersion === 'string' ? payload.scriptVersion.slice(0, 32) : '',
+            devices: devices
+        };
+    }
+
+    // Union an imported device record into the local one. Local values win on
+    // conflict; nothing is ever removed.
+    function mergeCredentialSet(existing, incoming) {
+        const base = existing && typeof existing === 'object' ? existing : {};
+        const data = {
+            username: typeof base.username === 'string' && base.username ? base.username : (incoming.username || ''),
+            passwords: Array.isArray(base.passwords) ? base.passwords.slice() : [],
+            pairs: Array.isArray(base.pairs)
+                ? base.pairs.map(p => ({ username: p.username, password: p.password }))
+                : []
+        };
+        if (base.smartwifi) {
+            data.smartwifi = { email: base.smartwifi.email || '', password: base.smartwifi.password || '' };
+        }
+
+        let addedPasswords = 0;
+        for (const password of incoming.passwords || []) {
+            if (!data.passwords.includes(password)) {
+                data.passwords.push(password);
+                addedPasswords++;
+            }
+        }
+
+        let addedPairs = 0;
+        const seen = new Set(data.pairs.map(p => p.username + '\u0000' + p.password));
+        for (const pair of incoming.pairs || []) {
+            const id = pair.username + '\u0000' + pair.password;
+            if (!seen.has(id)) {
+                seen.add(id);
+                data.pairs.push({ username: pair.username, password: pair.password });
+                addedPairs++;
+            }
+        }
+
+        let smartwifiConflict = false;
+        let smartwifiAdded = false;
+        if (incoming.smartwifi) {
+            const current = data.smartwifi;
+            if (!current || (!current.email && !current.password)) {
+                data.smartwifi = { email: incoming.smartwifi.email || '', password: incoming.smartwifi.password || '' };
+                smartwifiAdded = true;
+            } else if (current.email !== incoming.smartwifi.email || current.password !== incoming.smartwifi.password) {
+                smartwifiConflict = true;
+            }
+        }
+
+        const usernameFilled = !base.username && !!data.username;
+        return {
+            data: data,
+            addedPasswords: addedPasswords,
+            addedPairs: addedPairs,
+            smartwifiConflict: smartwifiConflict,
+            changed: addedPasswords > 0 || addedPairs > 0 || usernameFilled || smartwifiAdded
+        };
+    }
+
+    // Read every stored device credential (decrypted) for the export picker.
+    async function collectShareableCredentials() {
+        const entries = [];
+        for (const key of CREDENTIAL_KEYS) {
+            const data = await SecureStorage.get(key);
+            if (!data) continue;
+
+            const passwords = Array.isArray(data.passwords)
+                ? data.passwords.filter(p => typeof p === 'string' && p)
+                : [];
+            const pairs = Array.isArray(data.pairs)
+                ? data.pairs.filter(p => p && typeof p.username === 'string' && typeof p.password === 'string')
+                    .map(p => ({ username: p.username, password: p.password }))
+                : [];
+
+            let smartwifi = null;
+            if (key === 'LinksysVelop') {
+                const stored = await GM_getValue('LinksysVelop_smartwifi', null);
+                if (stored && (stored.email || stored.password)) {
+                    smartwifi = { email: stored.email || '', password: stored.password || '' };
+                }
+            }
+
+            if (!passwords.length && !pairs.length && !smartwifi) continue;
+            entries.push({
+                key: key,
+                username: typeof data.username === 'string' ? data.username : '',
+                passwords: passwords,
+                pairs: pairs,
+                smartwifi: smartwifi
+            });
+        }
+        return entries;
+    }
+
+    // Write imported device records. Merge mode never deletes; replace mode
+    // overwrites only the device types present in the file.
+    async function applySharedCredentials(devices, replaceExisting) {
+        const summary = { added: 0, updated: 0, unchanged: 0, conflicts: 0 };
+        for (const key of Object.keys(devices)) {
+            if (!CREDENTIAL_KEYS.includes(key)) continue;
+            const incoming = devices[key];
+            const existing = await SecureStorage.get(key);
+
+            if (replaceExisting) {
+                await SecureStorage.set(key, {
+                    username: incoming.username || '',
+                    passwords: incoming.passwords.slice(),
+                    pairs: incoming.pairs.slice()
+                });
+                if (key === 'LinksysVelop' && incoming.smartwifi) {
+                    await GM_setValue('LinksysVelop_smartwifi', incoming.smartwifi);
+                }
+                if (existing) summary.updated++; else summary.added++;
+                continue;
+            }
+
+            const merged = mergeCredentialSet(existing, incoming);
+            if (merged.changed) {
+                await SecureStorage.set(key, {
+                    username: merged.data.username,
+                    passwords: merged.data.passwords,
+                    pairs: merged.data.pairs
+                });
+            }
+            if (merged.smartwifiConflict) {
+                summary.conflicts++;
+            } else if (key === 'LinksysVelop' && merged.data.smartwifi) {
+                const stored = await GM_getValue('LinksysVelop_smartwifi', null);
+                if (!stored || (!stored.email && !stored.password)) {
+                    await GM_setValue('LinksysVelop_smartwifi', merged.data.smartwifi);
+                }
+            }
+            if (!existing) summary.added++;
+            else if (merged.changed) summary.updated++;
+            else summary.unchanged++;
+        }
+        return summary;
+    }
 
     // Migration helper
     const MigrationManager = {
@@ -2701,6 +3008,58 @@
         #save-status.autologin-visible {
             display: block !important;
         }
+
+        /* Credential sharing */
+        .autologin-share-device-list {
+            max-height: 260px !important;
+            overflow-y: auto !important;
+            border: 1px solid rgba(128, 128, 128, 0.3) !important;
+            border-radius: 4px !important;
+            padding: 0.5rem !important;
+            margin-bottom: 0.75rem !important;
+        }
+
+        .autologin-share-device-row {
+            display: flex !important;
+            align-items: center !important;
+            gap: 0.5rem !important;
+            padding: 0.3rem 0 !important;
+            cursor: pointer !important;
+        }
+
+        .autologin-share-device-row input[type="checkbox"] {
+            margin: 0 !important;
+        }
+
+        .autologin-share-count {
+            margin-left: auto !important;
+            font-size: 0.8rem !important;
+            opacity: 0.7 !important;
+        }
+
+        .autologin-share-toolbar {
+            display: flex !important;
+            gap: 0.5rem !important;
+            margin-bottom: 0.75rem !important;
+        }
+
+        .autologin-share-passphrase-row {
+            display: flex !important;
+            flex-wrap: wrap !important;
+            gap: 0.5rem !important;
+            align-items: center !important;
+        }
+
+        .autologin-share-passphrase-row input {
+            flex: 1 !important;
+            min-width: 0 !important;
+            font-family: monospace !important;
+        }
+
+        .autologin-share-preview-list {
+            margin: 0.5rem 0 1rem 1.25rem !important;
+            padding: 0 !important;
+        }
     `;
 
         const settingsHTMLBody = `
@@ -3917,6 +4276,360 @@
                             renderMimosaCustomerModelsCheckboxes(mimosaCustomerModels);
                         }
                     }
+
+                    // Add section heading for Credential Sharing
+                    const shareHeading = document.createElement('div');
+                    shareHeading.className = 'section-heading';
+                    shareHeading.textContent = 'Share Credentials';
+                    settingsForm.appendChild(shareHeading);
+
+                    const { categoryDiv: shareDiv, contentDiv: shareContent } = createCollapsibleCategory('Import / Export Encrypted Credentials', false);
+                    settingsForm.appendChild(shareDiv);
+
+                    shareContent.innerHTML =
+                        '<p class="autologin-note-text">Share selected device credentials as one encrypted file. The file is protected by a one-time passphrase that you send separately.</p>' +
+                        '<h3 class="autologin-subheading">Export</h3>' +
+                        '<label for="share-search">Filter device types</label>' +
+                        '<input type="search" id="share-search" placeholder="Search device types">' +
+                        '<div class="autologin-share-device-list" id="share-device-list"></div>' +
+                        '<div class="autologin-share-toolbar">' +
+                        '<button id="share-select-all">Select All</button>' +
+                        '<button id="share-select-none">Select None</button>' +
+                        '</div>' +
+                        '<label for="share-passphrase">One-time passphrase (send this separately from the file)</label>' +
+                        '<div class="autologin-share-passphrase-row">' +
+                        '<input type="text" id="share-passphrase" readonly>' +
+                        '<button id="share-passphrase-copy">Copy</button>' +
+                        '<button id="share-passphrase-regen">Regenerate</button>' +
+                        '</div>' +
+                        '<button id="share-export-btn" style="margin-top: 1rem;">Export Encrypted File</button>' +
+                        '<p class="autologin-note-text-small">Anyone with the file and this passphrase can read the credentials. Send them through different channels and delete the file when done.</p>' +
+                        '<hr style="margin: 1.5rem 0; border: none; border-top: 1px solid rgba(128, 128, 128, 0.3);">' +
+                        '<h3 class="autologin-subheading">Import</h3>' +
+                        '<label for="share-import-file">Encrypted export file</label>' +
+                        '<input type="file" id="share-import-file" accept=".json,application/json">' +
+                        '<label for="share-import-passphrase">One-time passphrase</label>' +
+                        '<input type="password" id="share-import-passphrase" placeholder="Enter the passphrase from the sender">' +
+                        '<button id="share-preview-btn" style="margin-top: 1rem;">Decrypt &amp; Preview</button>' +
+                        '<div id="share-import-preview"></div>' +
+                        '<label id="share-replace-label" style="display: none; margin-top: 1rem;">' +
+                        '<input type="checkbox" id="share-replace-existing"> Replace existing credentials for these device types' +
+                        '</label>' +
+                        '<button id="share-import-btn" style="display: none; margin-top: 1rem;">Import Credentials</button>';
+
+                    const sharePassphraseInput = document.getElementById('share-passphrase');
+                    const shareSearchInput = document.getElementById('share-search');
+                    const shareDeviceList = document.getElementById('share-device-list');
+                    const shareImportPreview = document.getElementById('share-import-preview');
+                    const shareReplaceLabel = document.getElementById('share-replace-label');
+                    const shareImportBtn = document.getElementById('share-import-btn');
+                    let shareEntries = [];
+                    let sharePreviewPayload = null;
+                    let shareImportFile = null;
+
+                    function refreshSharePassphrase() {
+                        sharePassphraseInput.value = generateSharePassphrase();
+                    }
+                    refreshSharePassphrase();
+
+                    function renderShareDeviceList() {
+                        shareDeviceList.innerHTML = '';
+                        const term = shareSearchInput.value.trim().toLowerCase();
+
+                        if (!shareEntries.length) {
+                            const empty = document.createElement('p');
+                            empty.className = 'autologin-note-text-small';
+                            empty.textContent = 'No stored credentials to share yet.';
+                            shareDeviceList.appendChild(empty);
+                            return;
+                        }
+
+                        const matching = shareEntries.filter(entry => {
+                            const name = (CATEGORY_DISPLAY_NAMES[entry.key] || entry.key).toLowerCase();
+                            return !term || name.includes(term);
+                        });
+
+                        if (!matching.length) {
+                            const empty = document.createElement('p');
+                            empty.className = 'autologin-note-text-small';
+                            empty.textContent = 'No device types match that filter.';
+                            shareDeviceList.appendChild(empty);
+                            return;
+                        }
+
+                        for (const entry of matching) {
+                            const row = document.createElement('label');
+                            row.className = 'autologin-share-device-row';
+
+                            const checkbox = document.createElement('input');
+                            checkbox.type = 'checkbox';
+                            checkbox.checked = entry.checked !== false;
+                            checkbox.addEventListener('change', () => {
+                                entry.checked = checkbox.checked;
+                            });
+
+                            const name = document.createElement('span');
+                            name.textContent = CATEGORY_DISPLAY_NAMES[entry.key] || entry.key;
+
+                            const count = document.createElement('span');
+                            count.className = 'autologin-share-count';
+                            const parts = [];
+                            if (entry.passwords.length) parts.push(entry.passwords.length + ' password' + (entry.passwords.length === 1 ? '' : 's'));
+                            if (entry.pairs.length) parts.push(entry.pairs.length + ' pair' + (entry.pairs.length === 1 ? '' : 's'));
+                            if (entry.smartwifi) parts.push('SmartWiFi');
+                            count.textContent = parts.join(', ');
+
+                            row.appendChild(checkbox);
+                            row.appendChild(name);
+                            row.appendChild(count);
+                            shareDeviceList.appendChild(row);
+                        }
+                    }
+
+                    function setAllShareChecks(checked) {
+                        const term = shareSearchInput.value.trim().toLowerCase();
+                        for (const entry of shareEntries) {
+                            const name = (CATEGORY_DISPLAY_NAMES[entry.key] || entry.key).toLowerCase();
+                            if (!term || name.includes(term)) entry.checked = checked;
+                        }
+                        renderShareDeviceList();
+                    }
+
+                    shareEntries = await collectShareableCredentials();
+                    renderShareDeviceList();
+
+                    // Credentials edited above may have changed since this section rendered;
+                    // refresh the picker whenever the section is opened.
+                    const shareHeader = shareDiv.querySelector('.category-header');
+                    if (shareHeader) {
+                        shareHeader.addEventListener('click', async function () {
+                            if (!shareHeader.classList.contains('collapsed')) {
+                                shareEntries = await collectShareableCredentials();
+                                renderShareDeviceList();
+                            }
+                        });
+                    }
+
+                    shareSearchInput.addEventListener('input', renderShareDeviceList);
+                    document.getElementById('share-select-all').addEventListener('click', () => setAllShareChecks(true));
+                    document.getElementById('share-select-none').addEventListener('click', () => setAllShareChecks(false));
+                    document.getElementById('share-passphrase-regen').addEventListener('click', function () {
+                        refreshSharePassphrase();
+                        showSaveStatus('New one-time passphrase generated');
+                    });
+
+                    document.getElementById('share-passphrase-copy').addEventListener('click', async function () {
+                        const text = sharePassphraseInput.value;
+                        let copied = false;
+                        try {
+                            if (navigator.clipboard && navigator.clipboard.writeText) {
+                                await navigator.clipboard.writeText(text);
+                                copied = true;
+                            }
+                        } catch (e) {
+                            // Clipboard API needs a secure context - fall back below.
+                        }
+                        if (!copied) {
+                            sharePassphraseInput.removeAttribute('readonly');
+                            sharePassphraseInput.select();
+                            copied = document.execCommand('copy');
+                            sharePassphraseInput.setAttribute('readonly', 'readonly');
+                        }
+                        showSaveStatus(copied
+                            ? 'Passphrase copied - send it separately from the file'
+                            : 'Copy the selected passphrase manually');
+                    });
+
+                    function downloadShareFile(file) {
+                        const blob = new Blob([JSON.stringify(file, null, 2)], { type: 'application/json' });
+                        const url = URL.createObjectURL(blob);
+                        const link = document.createElement('a');
+                        const stamp = new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-');
+                        link.href = url;
+                        link.download = 'autologin-credentials-' + stamp + '.json';
+                        link.style.display = 'none';
+                        settingsContainer.appendChild(link);
+                        link.click();
+                        link.remove();
+                        setTimeout(() => URL.revokeObjectURL(url), 1000);
+                    }
+
+                    document.getElementById('share-export-btn').addEventListener('click', async function () {
+                        const passphrase = sharePassphraseInput.value;
+                        const selected = shareEntries.filter(entry => entry.checked !== false);
+                        if (!selected.length) {
+                            showSaveStatus('Select at least one device type to export');
+                            return;
+                        }
+
+                        const button = this;
+                        button.disabled = true;
+                        try {
+                            const devices = {};
+                            for (const entry of selected) {
+                                const data = await SecureStorage.get(entry.key);
+                                if (!data) continue;
+                                devices[entry.key] = {
+                                    username: typeof data.username === 'string' ? data.username : '',
+                                    passwords: Array.isArray(data.passwords) ? data.passwords : [],
+                                    pairs: Array.isArray(data.pairs)
+                                        ? data.pairs.map(p => ({ username: p.username, password: p.password }))
+                                        : []
+                                };
+                                if (entry.key === 'LinksysVelop') {
+                                    const smartwifi = await GM_getValue('LinksysVelop_smartwifi', null);
+                                    if (smartwifi && (smartwifi.email || smartwifi.password)) {
+                                        devices[entry.key].smartwifi = { email: smartwifi.email || '', password: smartwifi.password || '' };
+                                    }
+                                }
+                            }
+                            if (!Object.keys(devices).length) {
+                                showSaveStatus('No credentials found for the selected device types');
+                                return;
+                            }
+                            const scriptVersion = typeof GM_info !== 'undefined' && GM_info.script ? GM_info.script.version : 'unknown';
+                            downloadShareFile(buildShareFile(devices, passphrase, scriptVersion));
+                            showSaveStatus('Encrypted export downloaded - send the passphrase separately');
+                        } catch (e) {
+                            console.error('Credential export failed:', e);
+                            showSaveStatus('Export failed: ' + e.message);
+                        } finally {
+                            button.disabled = false;
+                        }
+                    });
+
+                    document.getElementById('share-import-file').addEventListener('change', function () {
+                        shareImportFile = this.files && this.files[0] ? this.files[0] : null;
+                        sharePreviewPayload = null;
+                        shareImportPreview.innerHTML = '';
+                        document.getElementById('share-replace-existing').checked = false;
+                        shareReplaceLabel.style.display = 'none';
+                        shareImportBtn.style.display = 'none';
+                    });
+
+                    function readFileAsText(file) {
+                        return new Promise((resolve, reject) => {
+                            const reader = new FileReader();
+                            reader.onload = () => resolve(String(reader.result || ''));
+                            reader.onerror = () => reject(new Error('Could not read the selected file.'));
+                            reader.readAsText(file);
+                        });
+                    }
+
+                    function renderShareImportPreview(payload) {
+                        shareImportPreview.innerHTML = '';
+                        const deviceKeys = Object.keys(payload.devices);
+
+                        const intro = document.createElement('p');
+                        intro.className = 'autologin-note-text-small';
+                        intro.textContent = 'This file contains credentials for ' + deviceKeys.length +
+                            ' device type' + (deviceKeys.length === 1 ? '' : 's') +
+                            (payload.exportedAt ? ' (exported ' + payload.exportedAt + ')' : '') + ':';
+                        shareImportPreview.appendChild(intro);
+
+                        const list = document.createElement('ul');
+                        list.className = 'autologin-share-preview-list';
+                        for (const key of deviceKeys) {
+                            const entry = payload.devices[key];
+                            const parts = [];
+                            if (entry.passwords.length) parts.push(entry.passwords.length + ' password' + (entry.passwords.length === 1 ? '' : 's'));
+                            if (entry.pairs.length) parts.push(entry.pairs.length + ' pair' + (entry.pairs.length === 1 ? '' : 's'));
+                            if (entry.smartwifi) parts.push('SmartWiFi');
+                            const item = document.createElement('li');
+                            item.textContent = (CATEGORY_DISPLAY_NAMES[key] || key) + ': ' + parts.join(', ');
+                            list.appendChild(item);
+                        }
+                        shareImportPreview.appendChild(list);
+                    }
+
+                    document.getElementById('share-preview-btn').addEventListener('click', async function () {
+                        if (!shareImportFile) {
+                            showSaveStatus('Choose an export file first');
+                            return;
+                        }
+                        const passphrase = document.getElementById('share-import-passphrase').value;
+                        if (!normalizeSharePassphrase(passphrase)) {
+                            showSaveStatus('Enter the one-time passphrase');
+                            return;
+                        }
+
+                        const button = this;
+                        button.disabled = true;
+                        try {
+                            const text = await readFileAsText(shareImportFile);
+                            const file = parseShareFile(text);
+                            const payload = decryptShareFile(file, passphrase);
+                            sharePreviewPayload = payload;
+                            renderShareImportPreview(payload);
+                            shareReplaceLabel.style.display = '';
+                            shareImportBtn.style.display = '';
+                        } catch (e) {
+                            sharePreviewPayload = null;
+                            shareImportPreview.innerHTML = '';
+                            shareReplaceLabel.style.display = 'none';
+                            shareImportBtn.style.display = 'none';
+                            showSaveStatus(e.message);
+                        } finally {
+                            button.disabled = false;
+                        }
+                    });
+
+                    document.getElementById('share-import-btn').addEventListener('click', async function () {
+                        if (!sharePreviewPayload) return;
+                        const replaceExisting = document.getElementById('share-replace-existing').checked;
+                        const importedKeys = Object.keys(sharePreviewPayload.devices);
+
+                        if (replaceExisting) {
+                            const names = importedKeys.map(key => CATEGORY_DISPLAY_NAMES[key] || key).join(', ');
+                            if (!confirm('Replace the stored credentials for these device types?\n\n' + names + '\n\nThis cannot be undone.')) {
+                                return;
+                            }
+                        }
+
+                        const button = this;
+                        button.disabled = true;
+                        try {
+                            const summary = await applySharedCredentials(sharePreviewPayload.devices, replaceExisting);
+                            showSaveStatus('Import complete: ' + summary.added + ' new, ' + summary.updated + ' updated, ' +
+                                summary.unchanged + ' unchanged' +
+                                (summary.conflicts ? ', ' + summary.conflicts + ' SmartWiFi conflict(s) kept local' : ''));
+
+                            // Refresh the device credential editors with what was just imported.
+                            for (const key of importedKeys) {
+                                const fresh = await SecureStorage.get(key);
+                                const list = document.getElementById('password-list-' + key);
+                                if (list && fresh) {
+                                    renderPasswords(list, key, fresh.passwords || [], fresh.pairs || []);
+                                }
+                                const usernameInput = document.getElementById('username-' + key);
+                                if (usernameInput && fresh) {
+                                    usernameInput.value = fresh.username || '';
+                                }
+                            }
+                            shareEntries = await collectShareableCredentials();
+                            renderShareDeviceList();
+
+                            // Burn the imported material: nothing stays in the form.
+                            shareImportPreview.innerHTML = '';
+                            document.getElementById('share-import-passphrase').value = '';
+                            document.getElementById('share-import-file').value = '';
+                            document.getElementById('share-replace-existing').checked = false;
+                            shareReplaceLabel.style.display = 'none';
+                            shareImportBtn.style.display = 'none';
+                            sharePreviewPayload = null;
+                            shareImportFile = null;
+
+                            const burnNote = document.createElement('p');
+                            burnNote.className = 'autologin-note-text-small';
+                            burnNote.textContent = 'The passphrase and preview were cleared. Delete the export file from your Downloads folder (and any copies you sent) now.';
+                            shareImportPreview.appendChild(burnNote);
+                        } catch (e) {
+                            console.error('Credential import failed:', e);
+                            showSaveStatus('Import failed: ' + e.message);
+                        } finally {
+                            button.disabled = false;
+                        }
+                    });
 
                     // Add section heading for Network Subnets
                     const subnetSection = document.getElementById('subnet-config-section');
