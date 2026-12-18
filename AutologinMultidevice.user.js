@@ -87,6 +87,9 @@
     const SESSION_KEY_NAME = 'autologin_session_key';
     const SESSION_SALT_NAME = 'autologin_session_salt';
     const MASTER_CONFIG_KEY = 'autologin_master_config';
+    // Persisted during a v1 -> v2 upgrade so an interrupted migration can resume
+    // with the same derived key instead of orphaning already re-encrypted records.
+    const MIGRATION_KEY_NAME = 'autologin_migration_key';
 
     // CryptoJS-based encryption module (works on both HTTP and HTTPS)
     debugLog('🔐 Initializing CryptoJS encryption module...');
@@ -233,6 +236,19 @@
         async isUnlocked() {
             const keyHex = await GM_getValue(SESSION_KEY_NAME, null);
             if (!keyHex) return false;
+
+            // A session key from a legacy (v1) storage format cannot be used safely after
+            // the upgrade: it would silently fail to decrypt v2 records. Force one
+            // re-unlock, which migrates storage to v2.
+            const masterConfig = await GM_getValue(MASTER_CONFIG_KEY, null);
+            if (masterConfig) {
+                const isV2Key = CryptoJS.enc.Hex.parse(keyHex).sigBytes >= 64;
+                if (masterConfig.v !== 2 || !isV2Key) {
+                    debugLog('🔐 Legacy session format detected - re-unlock required');
+                    await this.clearSession();
+                    return false;
+                }
+            }
 
             // Check if sessionStorage flag exists
             const browserSessionActive = sessionStorage.getItem(this.SESSION_BROWSER_FLAG);
@@ -437,7 +453,9 @@
         },
 
         // Upgrade legacy v1 storage to authenticated v2 after a successful verify.
-        // All-or-nothing: decrypt everything first, then re-encrypt.
+        // Crash-safe: the new salt is persisted before any record is re-encrypted, so
+        // an interrupted run resumes with the same key. A record that cannot be
+        // decrypted is skipped, never fatal - one bad record must not lock the user out.
         async migrateToV2(password) {
             const config = await GM_getValue(MASTER_CONFIG_KEY, null);
             if (!config || config.v === 2) return true;
@@ -445,32 +463,52 @@
             debugLog('🔐 Upgrading credential storage to authenticated encryption...');
             const legacyKey = CryptoModule.deriveLegacyKey(password, config.salt);
 
-            const decrypted = {};
+            let migration = await GM_getValue(MIGRATION_KEY_NAME, null);
+            if (!migration) {
+                migration = { salt: CryptoModule.generateSalt(), iterations: PBKDF2_ITERATIONS };
+                await GM_setValue(MIGRATION_KEY_NAME, migration);
+            }
+            const keyMaterial = CryptoModule.deriveKey(password, migration.salt, migration.iterations);
+
+            let migrated = 0;
+            let skipped = 0;
             for (const key of CREDENTIAL_KEYS) {
                 const stored = await GM_getValue(key, null);
                 if (!stored) continue;
-                decrypted[key] = SecureStorage.isEncrypted(stored)
-                    ? CryptoModule.decrypt(stored, legacyKey)
-                    : stored;
-            }
 
-            const salt = CryptoModule.generateSalt();
-            const keyMaterial = CryptoModule.deriveKey(password, salt, PBKDF2_ITERATIONS);
+                let data = null;
+                if (SecureStorage.isEncrypted(stored)) {
+                    try {
+                        data = CryptoModule.decrypt(stored, legacyKey);
+                    } catch (e) {
+                        // Already re-encrypted by an interrupted earlier run?
+                        try {
+                            data = CryptoModule.decrypt(stored, keyMaterial);
+                        } catch (e2) {
+                            skipped++;
+                            console.error(`⚠️ Could not upgrade ${key} - leaving it untouched`);
+                            continue;
+                        }
+                    }
+                } else {
+                    data = stored;
+                }
 
-            for (const [key, data] of Object.entries(decrypted)) {
                 await SecureStorage.set(key, data, keyMaterial);
+                migrated++;
             }
 
             await GM_setValue(MASTER_CONFIG_KEY, {
                 enabled: true,
                 v: 2,
-                salt: salt,
-                iterations: PBKDF2_ITERATIONS,
+                salt: migration.salt,
+                iterations: migration.iterations,
                 verifier: CryptoModule.createVerifier(keyMaterial)
             });
-            await SessionManager.setSessionKey(keyMaterial, salt);
+            await GM_deleteValue(MIGRATION_KEY_NAME);
+            await SessionManager.setSessionKey(keyMaterial, migration.salt);
 
-            debugLog('✅ Credential storage upgraded');
+            debugLog(`✅ Credential storage upgraded (${migrated} migrated, ${skipped} skipped)`);
             return true;
         },
 
@@ -974,56 +1012,65 @@
                     const isValid = await MasterPasswordManager.verify(password);
 
                     if (isValid) {
-                        let config = await GM_getValue(MASTER_CONFIG_KEY);
-                        if (config.v !== 2) {
-                            // Upgrade legacy unauthenticated storage after a successful verify
-                            await MasterPasswordManager.migrateToV2(password);
-                            config = await GM_getValue(MASTER_CONFIG_KEY);
-                        }
-                        const key = CryptoModule.deriveKey(password, config.salt, config.iterations || PBKDF2_ITERATIONS);
-                        await SessionManager.setSessionKey(key, config.salt);
+                        try {
+                            let config = await GM_getValue(MASTER_CONFIG_KEY);
+                            if (config.v !== 2) {
+                                // Upgrade legacy unauthenticated storage after a successful verify
+                                await MasterPasswordManager.migrateToV2(password);
+                                config = await GM_getValue(MASTER_CONFIG_KEY);
+                            }
+                            const key = CryptoModule.deriveKey(password, config.salt, config.iterations || PBKDF2_ITERATIONS);
+                            await SessionManager.setSessionKey(key, config.salt);
 
-                        // Proactively cache all credentials
-                        debugLog('🔓 Unlocked! Caching all credentials...');
-                        await cacheAllCredentials(key);
+                            // Proactively cache all credentials
+                            debugLog('🔓 Unlocked! Caching all credentials...');
+                            await cacheAllCredentials(key);
 
-                        // Verify session key and cache are fully accessible
-                        // This ensures GM storage has synced properly before continuing
-                        debugLog('🔄 Verifying session is fully initialized...');
-                        let retries = 0;
-                        const maxRetries = 30; // Wait up to 3 seconds
-                        let fullyReady = false;
+                            // Verify session key and cache are fully accessible
+                            // This ensures GM storage has synced properly before continuing
+                            debugLog('🔄 Verifying session is fully initialized...');
+                            let retries = 0;
+                            const maxRetries = 30; // Wait up to 3 seconds
+                            let fullyReady = false;
 
-                        while (retries < maxRetries) {
-                            const retrievedKey = await SessionManager.getSessionKey();
-                            const cacheActive = await CredentialCache.hasAny();
+                            while (retries < maxRetries) {
+                                const retrievedKey = await SessionManager.getSessionKey();
+                                const cacheActive = await CredentialCache.hasAny();
 
-                            if (retrievedKey && cacheActive) {
-                                debugLog('✅ Session fully verified - key and cache ready');
-                                fullyReady = true;
-                                break;
+                                if (retrievedKey && cacheActive) {
+                                    debugLog('✅ Session fully verified - key and cache ready');
+                                    fullyReady = true;
+                                    break;
+                                }
+
+                                if (retries % 5 === 0 && retries > 0) {
+                                    debugLog('⏳ Still waiting for session to sync... (' + (retries * 100) + 'ms)');
+                                }
+                                await new Promise(resolve => setTimeout(resolve, 100));
+                                retries++;
                             }
 
-                            if (retries % 5 === 0 && retries > 0) {
-                                debugLog('⏳ Still waiting for session to sync... (' + (retries * 100) + 'ms)');
+                            if (!fullyReady) {
+                                errorMsg.textContent = '⚠️ Session sync timeout - please try again';
+                                errorMsg.style.color = '#ff9800';
+                                button.disabled = false;
+                                button.textContent = 'Unlock';
+                                button.style.background = '#007bff';
+                                return;
                             }
-                            await new Promise(resolve => setTimeout(resolve, 100));
-                            retries++;
-                        }
 
-                        if (!fullyReady) {
-                            errorMsg.textContent = '⚠️ Session sync timeout - please try again';
+                            // Session is fully ready - close prompt and continue
+                            debugLog('✅ Credentials unlocked - continuing with autologin');
+                            document.body.removeChild(overlay);
+                            resolve(true);
+                        } catch (e) {
+                            console.error('Unlock failed:', e.message);
+                            errorMsg.textContent = '⚠️ Unlock failed: ' + e.message + ' - try again';
                             errorMsg.style.color = '#ff9800';
                             button.disabled = false;
                             button.textContent = 'Unlock';
                             button.style.background = '#007bff';
-                            return;
                         }
-
-                        // Session is fully ready - close prompt and continue
-                        debugLog('✅ Credentials unlocked - continuing with autologin');
-                        document.body.removeChild(overlay);
-                        resolve(true);
                     } else {
                         errorMsg.textContent = '❌ Incorrect password';
                         button.disabled = false;
@@ -1646,7 +1693,8 @@
             return true;
         }
 
-        return new RegExp('^' + globToRegex(pathPattern)).test(window.location.pathname);
+        // Anchor the path too: "example.com/admin" must not match /administrator
+        return new RegExp('^' + globToRegex(pathPattern) + '$').test(window.location.pathname);
     }
 
     function isCurrentHostnameEnabled() {
@@ -2822,7 +2870,7 @@
                         if (!savedData.pairs) savedData.pairs = [];
                         // Defensive: Ensure pairs is an array
                         if (!Array.isArray(savedData.pairs)) {
-                            console.error('CRITICAL: savedData.pairs is not an array!', savedData.pairs);
+                            console.error('CRITICAL: savedData.pairs is not an array! type=' + typeof savedData.pairs);
                             savedData.pairs = [];
                         }
 
@@ -3231,7 +3279,7 @@
                             console.warn('🔧 Repaired stringified passwords array');
                         } catch (e) {
                             savedData.passwords = [];
-                            console.error('❌ Failed to parse passwords:', e);
+                            console.error('❌ Failed to parse passwords - resetting to []');
                         }
                     }
                     if (savedData.pairs && typeof savedData.pairs === 'string') {
@@ -3240,7 +3288,7 @@
                             console.warn('🔧 Repaired stringified pairs array');
                         } catch (e) {
                             savedData.pairs = [];
-                            console.error('❌ Failed to parse pairs:', e);
+                            console.error('❌ Failed to parse pairs - resetting to []');
                         }
                     }
 
@@ -3325,7 +3373,7 @@
                             if (!savedData.pairs) savedData.pairs = [];
                             // Defensive: Ensure pairs is an array
                             if (!isRealArray(savedData.pairs)) {
-                                console.error('CRITICAL: savedData.pairs is not an array!', savedData.pairs);
+                                console.error('CRITICAL: savedData.pairs is not an array! type=' + typeof savedData.pairs);
                                 savedData.pairs = [];
                             }
 
@@ -3478,7 +3526,7 @@
                         const { categoryDiv: passwordDiv, contentDiv: passwordContent } = createCollapsibleCategory('Security Settings', false);
 
                         passwordContent.innerHTML =
-                            '<p class="autologin-note-text" style="margin-bottom: 1rem;">🔐 Your credentials are encrypted with AES-256-GCM encryption. Change your master password here if needed.</p>' +
+                            '<p class="autologin-note-text" style="margin-bottom: 1rem;">🔐 Your credentials are encrypted with AES-256 encryption. Change your master password here if needed.</p>' +
                             '<label for="current-master-password">Current Master Password</label>' +
                             '<input type="password" id="current-master-password" placeholder="Enter current password">' +
                             '<label for="new-master-password">New Master Password</label>' +
@@ -6755,7 +6803,7 @@
                                 creds.passwords = [];
                             }
                         } catch (e) {
-                            console.error('❌ Failed to parse corrupted passwords for ' + credentialDeviceType, e);
+                            console.error('❌ Failed to parse corrupted passwords for ' + credentialDeviceType);
                             creds.passwords = [];
                         }
                     } else if (creds.passwords) {
@@ -6776,7 +6824,7 @@
                                 creds.pairs = [];
                             }
                         } catch (e) {
-                            console.error('❌ Failed to parse corrupted pairs for ' + credentialDeviceType, e);
+                            console.error('❌ Failed to parse corrupted pairs for ' + credentialDeviceType);
                             creds.pairs = [];
                         }
                     } else if (creds.pairs) {

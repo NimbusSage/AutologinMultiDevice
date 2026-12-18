@@ -138,6 +138,12 @@ test('hostname: pattern without a path matches any path', () => {
     assert.strictEqual(matches('10.0.0.1.example.internal', '10.0.0.1.example.internal'), true);
 });
 
+test('hostname SECURITY: path pattern is anchored at the end', () => {
+    // "example.com/admin" must not match /administrator
+    assert.strictEqual(matches('example.com', 'example.com/admin', '/administrator'), false);
+    assert.strictEqual(matches('example.com', 'example.com/admin', '/admin'), true);
+});
+
 test('hostname: scheme prefix in pattern is ignored', () => {
     assert.strictEqual(matches('demo.sonicwall.com', 'https://demo.sonicwall.com/*', '/login'), true);
 });
