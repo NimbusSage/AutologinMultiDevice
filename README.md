@@ -1,224 +1,82 @@
 # AutoLogin - Multi-Device
 
-**Status:** Production Ready 🚀
-
-Automatic login userscript for network hardware devices used in ISP environments. Supports 27+ device types with encrypted credential storage and flexible URL matching.
+AutoLogin is a single JavaScript userscript that signs in to the web interfaces of network devices, servers, firewalls and storage. It detects 48 types of devices on its own, from the page, and tries your saved passwords in order until one works. If you open dozens of device login pages in a day, it handles the typing and the retrying so you do not have to.
 
 ## Features
 
-**✅ Tons of Supported Devices** : UBNT, Mimosa, Cambium, Cisco, HP iLO, Dell iDRAC, SonicWall, LANCOM, and more  
-**✅ Flexible URL Matching** : IP subnets and hostname patterns with wildcards  
-**✅ Secure Storage** : AES-256 encryption with master password  
-**✅ Auto Detection** : Identifies device type automatically  
-**✅ Smart Retry** : Tries multiple passwords until successful  
-**✅ Theme Control** : Dark/light mode on supported devices  
-**✅ Captcha Solving** : Auto-fills VSol captchas  
-**✅ Customer Models** : Separate credentials for certain customer devices  
+- **Automatic detection**: identifies which of 48 device types it is looking at.
+- **Ordered password attempts**: for each device type you save one or more passwords, and username and password pairs where a device needs them. AutoLogin tries them in order.
+- **Lockout protection**: after too many failed attempts it stops, so it does not lock the account on the device. A button on the page pauses and resumes it.
+- **Separate customer credentials**: Ubiquiti, Mimosa, Cambium and VSol have two entries each, one for infrastructure and one for customer devices. For Ubiquiti and Mimosa you choose which customer models are recognized.
+- **Network allowlist**: the script loads on every page but only acts on addresses you allow. The private ranges `10.0.0.0/8`, `172.16.0.0/12` and `192.168.0.0/16` are allowed from the start, and you can add subnets in CIDR form and hostname patterns with wildcards.
+- **Encrypted storage**: every saved login is encrypted with AES-256-CBC and authenticated with HMAC-SHA256. The key comes from your master password through PBKDF2-SHA256 with 310,000 iterations.
+- **Encrypted sharing**: export the device types you choose as one encrypted file, protected by a generated 25-character passphrase you send separately. The person who imports the file sees a preview first, and importing adds to what they have or replaces it.
+- **Per-type toggle**: each device type can be switched off in the settings.
+- **Theme and captcha**: sets a light, dark or system theme on Ubiquiti Wave (MLO5, MLO6), AF60 and AF60-LR devices, and fills in the captcha on VSol login pages.
+- **Works on HTTP and HTTPS**: no internet connection needed after the script is installed.
 
-## Installation
+## Install
 
-### Requirements
+1. Install a userscript manager: [ScriptCat](https://scriptcat.org/) (recommended), [Tampermonkey](https://www.tampermonkey.net/), [Violentmonkey](https://violentmonkey.github.io/) or [Greasemonkey](https://www.greasespot.net/).
+2. [Install AutoLogin](https://raw.githubusercontent.com/NimbusSage/AutologinMultiDevice/main/AutologinMultidevice.user.js) and confirm the installation when your userscript manager prompts you.
+3. After that, the userscript manager checks for updates by itself.
 
-- Browser with userscript extension:
-  - [ScriptCat](https://scriptcat.org/) (recommended)
-  - [Tampermonkey](https://www.tampermonkey.net/)
-  - Violentmonkey or Greasemonkey
+## First use
 
-### Install the Script
+1. Open the login page of a device on your private network.
+2. Open the menu of your userscript manager and choose "AutoLogin Settings".
+3. Open the device type and add a password.
+4. AutoLogin asks you to create a master password of at least 8 characters. Nothing is saved until you do.
+5. Reload the login page. AutoLogin signs in.
 
-1. Install a userscript manager extension
-2. [![Install userscript](https://img.shields.io/badge/INSTALL-UserScript-green?logo=javascript&logoColor=white)](https://raw.githubusercontent.com/NimbusSage/AutologinMultiDevice/main/AutologinMultidevice.user.js)
-3. Confirm installation when prompted
-4. Configure network settings (see Network Configuration below)
+![The AutoLogin settings window showing a dark list titled "Device Credentials" with one collapsed row for each device type, from Ubiquiti Wave to BaiCells.](docs/images/settings.png)
 
----
+## Where it runs
 
-## Quick Start
+The script loads on every page in your browser, but it only acts on addresses you allow. The private ranges `10.0.0.0/8`, `172.16.0.0/12` and `192.168.0.0/16` are allowed from the start, and you can switch any of them off. You add other subnets in CIDR form and hostname patterns with wildcards under Network Configuration in the settings.
 
-### First Time Setup
+The settings only open on a page whose address is allowed. To allow your first public address or hostname, open the settings from a page on your private network.
 
-1. Visit any device login page
-2. You'll be prompted to create a master password
-3. Add passwords in Settings for each device type
-4. Script automatically logs in using saved credentials
+- `192.168.1.0/24`: one subnet.
+- `example.com/*`: one host with any path.
+- `*.example.com/*`: every subdomain with any path.
 
-### Access Settings
+## Security
 
-1. Click your userscript extension icon, or right click on a web page
-2. Find "AutoLogin - Multi-Device" in the menu
-3. Click "AutoLogin Settings"
-4. Configure passwords for your devices
+- Every saved login is encrypted with AES-256-CBC and authenticated with HMAC-SHA256. The key is derived from your master password through PBKDF2-SHA256 with 310,000 iterations.
+- The crypto library, CryptoJS 4.2.0, is bundled in the script. It is not loaded from another server.
+- Logins are stored in the storage of your userscript manager, in your browser. There is no server and no account.
+- You unlock once per browser session. After 5 minutes without activity it locks again, unless you turn that off. "AutoLogin Lock Now" in the userscript manager menu locks it at once.
+- The settings window shows saved passwords in readable text while it is open. Close it when you are done.
+- A forgotten master password cannot be recovered. There is no reset button. Delete the script's stored data in the userscript manager and enter your logins again.
+- If you choose Skip when AutoLogin asks for the master password, it stays off on that page.
+- Use this script only on devices you are authorized to access.
 
-### Security
+## Supported devices
 
-- **Secure Storage:** AES-256-CBC encryption with HMAC-SHA256 authentication on every stored credential
-- **Session Lock:** Enter password once per browser session
-- **No Cloud Storage:** Everything stored locally in browser
-- **Change Password:** Settings → Security Settings
+| Type | Brands and models |
+|---|---|
+| **Routers and switches** | MikroTik (RouterOS and SwOS), Cisco (Catalyst IOS-XE 3XXX, 8XXX and 9XXX, Business switches, RV routers and wireless access points), Juniper (J-Web), Aruba (ArubaOS), LANCOM (LCOS), DrayTek (VigorOS), Netonix, Extreme (EXOS), Linksys (Velop, SmartWiFi, LRT, LGS, LAPAC and 5G routers), TRENDnet (TEG, TI, TL and TPE switches), Tenda switches, NetComm 3G and 4G routers, Cudy, Peplink Balance, OpenWrt, OPNsense, pfSense |
+| **Wireless ISP radios** | Mimosa (B5, B11, A5, C5x, G2), Cambium (PTP and PTMP), Aviat WTM, Tarana, BaiCells, BlinQ |
+| **Ubiquiti** | Wave (MLO5, MLO6), airOS (AC, AF, M), EdgeSwitch, fiber OLT and ONU |
+| **VSol** | GPON OLT, XPON ONU, WiFi routers |
+| **Network controllers** | ONOS, TP-Link Omada and Pharos, NextEPC and Open5GS, RUCKUS SmartZone |
+| **Firewalls and VPN** | Fortinet FortiGate, Sophos XG, SonicWall SonicOS, Check Point Gaia, Peplink FusionHub |
+| **Servers and storage** | Proxmox VE, VMware ESXi (6.x to 8.x), openmediavault, TrueNAS, Synology DSM 7, Unraid, HP iLO (4 and 5), Dell iDRAC, Supermicro IPMI |
+| **Power** | Schneider UPS |
 
----
+## Troubleshooting
 
-## Network Configuration
+- **Nothing happens on a page**: the script only acts on addresses you have allowed. Check Network Configuration in the settings and add the subnet or hostname pattern. The settings themselves only open on an allowed page, so start from a page on your private network.
+- **It does not sign in**: open the settings, find the device type, and check that a password is saved for it. Make sure the device type is not switched off.
+- **It stopped trying**: AutoLogin stops after too many failed attempts to avoid locking the account on the device. Correct the saved password in the settings, then reload the page.
+- **Forgotten master password**: a forgotten master password cannot be recovered. Delete the script's stored data in your userscript manager, then set up your logins again.
+- **Updates**: the userscript manager checks for updates by itself after installation. You do not need to reinstall.
 
-The script only runs on explicitly configured networks for security. Configure in Settings → Network Configuration.
+## Development
 
-### IP Subnet Matching
+Run `node dev/test.js` to run the tests. They need Node.js and no packages, and they run against the same file that users install. Report security problems through the private report button described in [SECURITY.md](SECURITY.md).
 
-Configure CIDR subnets where the script should run:
-- `192.168.1.0/24` - Single subnet (192.168.1.0-255)
-- `10.0.0.0/8` - Large network (all 10.x.x.x addresses)
-- `172.16.0.0/12` - Private range (172.16.0.0-172.31.255.255)
+## License
 
-**Example:** Accessing device at `192.168.1.1` requires subnet `192.168.1.0/24` enabled.
-
-### Hostname Pattern Matching
-
-Configure hostname patterns with wildcard support:
-- `example.com/*` - Match exact domain with any path
-- `*.example.com/*` - Match any subdomain with any path
-- `demo.sonicwall.com/*` - Match specific subdomain with any path
-
-**Example:** Accessing device at `demo.sonicwall.com/login` requires pattern `demo.sonicwall.com/*` enabled.
-
-### Configuration Steps
-
-1. Open AutoLogin Settings
-2. Scroll to "Network Configuration"
-3. Expand "Network Subnets" or "Hostname Patterns"
-4. Click "Add Custom Subnet" or "Add Hostname Pattern"
-5. Enter subnet (CIDR) or hostname pattern
-6. Pattern is automatically enabled
-7. Use checkboxes to enable/disable as needed
-
-**Security Note:** Script will NOT run on any URL that isn't explicitly configured. You'll receive a notification if you visit an unconfigured network.
-
----
-
-## Supported Devices
-
-| Device Types | Brands / Models |
-| ------------- | -------------- |
-| **Routers & Switches** | MikroTik(RouterOS & SwOS), Cisco( Catalyst IOS-XE 3XXX/8XXX/9XXX, Business Smart Switches, Business RV Routers, Business Wireless APs), Juniper(Junos OS J-Web), Aruba(ArubaOS), LANCOM(LCOS - routers, switches, aps), DrayTek(VigorOS - routers, switches, aps), Netonix, Extreme EXOS, Linksys (Velop Mesh, SmartWiFi, LRT routers, LGS switches, LAPAC aps, 5G routers), TRENDnet (most TEG, TI, TL, TPE switches), Tenda switches, NetComm 3G/4G routers, Cudy routers/aps, Peplink Balance series(and others), OpenWRT, OPNSense, pfSense |
-| **WISP Radios** | Mimosa(B5/11, A5, C5x, G2), Cambium(PTP/PTMP APs & SMs), Aviat(WTMXXXX), Tarana Wireless, BaiCells enodeB, BlinQ enodeB |
-| **Network Controllers** | ONOS, TP-Link Omada & PharOS, NextEPC / Open5gs, RUCKUS SmartZone |
-| **Server/NAS Controllers** | Proxmox VE, VMWare ESXi (v6.X-v8.X), openmediavault, TrueNAS Community/SCALE, Synology/Xpenology (DSM 7.X), UNRAID, HP iLO (4 & 5), Dell iDRAC |
-| **Firewalls / VPNs** | Fortinet Fortigate, Sophos XG, SonicWall SonicOS, Check Point Gaia, Peplink FusionHub |
-| **UBNT/Ubiquiti** | Wave (MLO5/6), AirOS (AC/AF/M), EdgeSwitch, Fiber OLT/ONU |
-| **VSol** | OLT GPON, ONU XPON/D401, WiFi Routers |
-| **Others** | Schneider UPS |
-
----
-
-## Usage Tips
-
-### Per-Device Control
-- Enable/disable autologin for specific device types in Settings
-- Configure separate passwords for customer vs infrastructure devices
-- Customize customer device model detection (UBNT, Mimosa, MikroTik, etc..)
-
-### Theme Preferences
-- Set dark/light/system theme for supported devices
-- Automatically applied after successful login
-- Configure in Settings → Theme Settings
-
-### Troubleshooting
-- **Script not running?** Check Network Configuration - add subnet or hostname pattern
-- **Not logging in?** Check passwords in Settings
-- **Wrong credentials?** Add/update passwords for device type
-- **Master password?** Reset in Settings → Security (re-enter credentials)
-- **Debug mode:** Toggle in Settings → Debug Settings
-
----
-
-## How It Works
-1. **Detection:** Identifies device type from page structure and URL
-2. **Credential Lookup:** Gets encrypted passwords for device type
-3. **Auto-Fill:** Fills username/password fields with proper events
-4. **Submit:** Clicks login button and monitors for success
-5. **Retry:** If login fails, tries next password automatically
-6. **Notification:** Shows success/failure message when done
-
-### Smart Features
-- **Detection Cache:** 2-second cache eliminates redundant checks (90% faster)
-- **Captcha Solving:** VSol devices auto-solved using algorithm/interception
-- **XHR Injection:** MikroTik SwOS authenticated via XHR interception
-- **Session Memory:** Remembers last attempt to resume after page reload
-
----
-
-## Developer Info
-
-### Tech Stack
-- Pure JavaScript (ES6+)
-- CryptoJS 4.2.0 (bundled in the script, not loaded from a CDN) for AES-256-CBC encryption
-- Greasemonkey APIs (GM_getValue, GM_setValue, etc.)
-- Runs at `document-start` for early detection
-
-### Code Structure
-```bash
-AutologinMultidevice.user.js
-├── Security Module (CryptoJS encryption)
-├── Detection System (25+ device types, cached)
-├── Login Logic (smart retry with session memory)
-├── Settings UI (embedded inline HTML)
-└── Device Handlers (device-specific login flows)
-```
-
-### Key Functions
-- `detectLoginType()` - Identifies device (cached, 90% faster)
-- `doLoginAttempt()` - Handles login submission
-- `SecureStorage` - AES-256 encrypted storage wrapper
-- `isLoginSuccessful()` - Verifies login completion
-
----
-
-## Configuration
-
-### Global Constants
-- `CREDENTIAL_KEYS` - List of all device type keys
-- `DEVICE_CATEGORIES` - Default usernames per device
-- `DETECTION_CACHE_TTL` - Cache duration (2000ms default)
-- `DEBUG` - Enable debug logging (false in production)
-
-### Storage Keys
-- `autologin_master_config` - Master password config
-- `autologin_session_key` - Session encryption key
-- `[DeviceType]` - Encrypted credentials per device
-- `subnet_config` - Configured IP subnets (CIDR notation)
-- `hostname_config` - Configured hostname patterns with wildcards
-- `UBNT_CUSTOMER_MODELS` - Customer device models
-- `MIMOSA_CUSTOMER_MODELS` - Mimosa customer models
-
----
-
-## License & Support
-
-**Author:** Ethan Ludwig (NimbusSage)
-**Repository:** https://github.com/NimbusSage/AutologinMultiDevice
-**Issues:** Report bugs via repository issues
-
-**Note:** This script is provided as-is for ISP/network administration use. Use responsibly and only on devices you have authorization to access.
-
----
-
-## FAQ
-
-**Q: Is this secure?**
-A: Yes. Credentials are encrypted with AES-256-CBC and each ciphertext is authenticated with HMAC-SHA256. The master password is stretched with PBKDF2 at 310,000 iterations. All credentials stay in local browser storage; nothing is sent to a cloud service.
-
-**Q: Does it work on HTTP devices?**
-A: Yes. CryptoJS works on both HTTP and HTTPS.
-
-**Q: Can I use different passwords per device?**
-A: Yes. Add multiple passwords per device type in Settings.
-
-**Q: What if I forget my master password?**
-A: Reset in Settings → Security. You'll lose and need to re-enter all credentials!
-
-**Q: Does it work offline?**
-A: Yes. Settings and all features work offline after installation.
-
-**Q: How do I update?**
-A: Your userscript manager checks for updates automatically.
-
----
+[MIT](LICENSE)
