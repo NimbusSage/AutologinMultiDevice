@@ -314,6 +314,52 @@ test('secure storage: envelopes carry no stale salt/iterations metadata', async 
     assert.strictEqual(JSON.stringify(CryptoModule.decrypt(stored, KEY)), JSON.stringify(SECRET_DATA));
 });
 
+/** SecureStorage on a fresh install, with the user's answer to the master password prompt. */
+function loadFreshStorage(createsMasterPassword) {
+    const store = {};
+    const context = vm.createContext({
+        console,
+        CryptoModule,
+        SessionManager: { getSessionKey: async () => (store.autologin_master_config ? KEY : null) },
+        CredentialCache: { get: async () => null, set: async () => { } },
+        GM_getValue: async (key, fallback) => (key in store ? store[key] : fallback),
+        GM_setValue: async (key, value) => { store[key] = value; },
+        showPasswordPromptWithCoordination: async () => {
+            if (createsMasterPassword) store.autologin_master_config = { enabled: true, v: 2, salt: SALT, iterations: 1000 };
+            return createsMasterPassword;
+        },
+        MASTER_CONFIG_KEY: 'autologin_master_config',
+        debugLog: () => { }
+    });
+    vm.runInContext(extractConstObject(source, 'SecureStorage'), context);
+    return { SecureStorage: vm.runInContext('SecureStorage', context), store };
+}
+
+test('secure storage SECURITY: the first login waits for a master password and is stored encrypted', async () => {
+    const { SecureStorage, store } = loadFreshStorage(true);
+    await SecureStorage.set('Mikrotik', SECRET_DATA);
+    assert.strictEqual(store.Mikrotik._encrypted, true);
+    assert.strictEqual(JSON.stringify(store).includes('hunter2'), false, 'plaintext must never reach the store');
+    assert.strictEqual(JSON.stringify(CryptoModule.decrypt(store.Mikrotik, KEY)), JSON.stringify(SECRET_DATA));
+});
+
+test('secure storage SECURITY: skipping the master password stores nothing', async () => {
+    const { SecureStorage, store } = loadFreshStorage(false);
+    await assert.rejects(SecureStorage.set('Mikrotik', SECRET_DATA), /Nothing was saved/);
+    assert.deepStrictEqual(store, {});
+});
+
+test('secure storage SECURITY: the Linksys cloud login never bypasses encryption', () => {
+    assert.strictEqual(source.split("'LinksysVelop_smartwifi'").length - 1, 1, 'use SMARTWIFI_KEY, declared once');
+    assert.ok(source.includes('const SECRET_KEYS = [...CREDENTIAL_KEYS, SMARTWIFI_KEY]'));
+    assert.strictEqual(/GM_[gs]etValue\(SMARTWIFI_KEY/.test(source), false, 'read and write it through SecureStorage');
+});
+
+test('master password prompt: Skip only uses names that exist in its scope', () => {
+    assert.strictEqual(extractFunction(source, 'showPasswordPrompt').includes('scriptActive'), false,
+        'scriptActive lives inside startScript, so assigning it here throws in strict mode');
+});
+
 // ---------------------------------------------------------------------------
 // Credential sharing - encrypted export/import
 // ---------------------------------------------------------------------------

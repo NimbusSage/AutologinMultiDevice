@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AutoLogin - Multi-Device
 // @description  Autologin for many different devices / controllers
-// @version      0.21.0
+// @version      0.21.1
 // @match        https://*/*
 // @match        http://*/*
 // @grant        GM_notification
@@ -360,6 +360,12 @@
         'ProxmoxVE', 'VMwareESXi', 'OpenMediaVault', 'TrueNAS', 'SynologyDSM', 'Unraid', 'HPiLO', 'DellIDRAC', 'SuperMicroIPMI', 'SchneiderUPS', 'VSOL_WIFI_ROUTER'
     ];
 
+    // Linksys cloud login (email and password), kept apart from the device passwords
+    const SMARTWIFI_KEY = 'LinksysVelop_smartwifi';
+
+    // Every record that holds a login: encrypted, migrated and re-keyed together
+    const SECRET_KEYS = [...CREDENTIAL_KEYS, SMARTWIFI_KEY];
+
     // Global device categories - defines username and default passwords for each device type
     const DEVICE_CATEGORIES = {
         Wave: { username: 'ubnt', defaultPasswords: [] },
@@ -476,7 +482,7 @@
 
             let migrated = 0;
             let skipped = 0;
-            for (const key of CREDENTIAL_KEYS) {
+            for (const key of SECRET_KEYS) {
                 const stored = await GM_getValue(key, null);
                 if (!stored) continue;
 
@@ -558,10 +564,8 @@
 
         // Get all credential keys
         async getAllCredentials(sessionKey) {
-            // Using global CREDENTIAL_KEYS array
-
             const allData = {};
-            for (const key of CREDENTIAL_KEYS) {
+            for (const key of SECRET_KEYS) {
                 const data = await SecureStorage.get(key, sessionKey);
                 if (data) allData[key] = data;
             }
@@ -686,11 +690,16 @@
     };
 
     // Proactively cache all credentials after unlock
-    async function cacheAllCredentials(sessionKey) {
-        // Using global CREDENTIAL_KEYS array
+    async function hasStoredSecrets() {
+        for (const key of SECRET_KEYS) {
+            if (await GM_getValue(key, null)) return true;
+        }
+        return false;
+    }
 
+    async function cacheAllCredentials(sessionKey) {
         let cachedCount = 0;
-        for (const key of CREDENTIAL_KEYS) {
+        for (const key of SECRET_KEYS) {
             const stored = await GM_getValue(key, null);
             if (stored && SecureStorage.isEncrypted(stored)) {
                 try {
@@ -772,9 +781,11 @@
 
             const config = await GM_getValue(MASTER_CONFIG_KEY, null);
             if (!config) {
-                // Master password not enabled by the user - plaintext storage is the documented mode
-                await GM_setValue(key, value);
-                return true;
+                // First login to be stored: a master password comes first, never plaintext
+                if (!(await showPasswordPromptWithCoordination(true))) {
+                    throw new Error('Nothing was saved - create a master password first');
+                }
+                sessionKey = await SessionManager.getSessionKey();
             }
 
             if (!sessionKey) {
@@ -1038,7 +1049,7 @@
 
             let smartwifi = null;
             if (key === 'LinksysVelop') {
-                const stored = await GM_getValue('LinksysVelop_smartwifi', null);
+                const stored = await SecureStorage.get(SMARTWIFI_KEY);
                 if (stored && (stored.email || stored.password)) {
                     smartwifi = { email: stored.email || '', password: stored.password || '' };
                 }
@@ -1072,7 +1083,7 @@
                     pairs: incoming.pairs.slice()
                 });
                 if (key === 'LinksysVelop' && incoming.smartwifi) {
-                    await GM_setValue('LinksysVelop_smartwifi', incoming.smartwifi);
+                    await SecureStorage.set(SMARTWIFI_KEY, incoming.smartwifi);
                 }
                 if (existing) summary.updated++; else summary.added++;
                 continue;
@@ -1089,9 +1100,9 @@
             if (merged.smartwifiConflict) {
                 summary.conflicts++;
             } else if (key === 'LinksysVelop' && merged.data.smartwifi) {
-                const stored = await GM_getValue('LinksysVelop_smartwifi', null);
+                const stored = await SecureStorage.get(SMARTWIFI_KEY);
                 if (!stored || (!stored.email && !stored.password)) {
-                    await GM_setValue('LinksysVelop_smartwifi', merged.data.smartwifi);
+                    await SecureStorage.set(SMARTWIFI_KEY, merged.data.smartwifi);
                 }
             }
             if (!existing) summary.added++;
@@ -1103,12 +1114,21 @@
 
     // Migration helper
     const MigrationManager = {
-        // Migrate all plaintext credentials to encrypted format
+        // Encrypt every record that an older version stored in plaintext
+        async encryptPlaintext(key) {
+            let count = 0;
+            for (const name of SECRET_KEYS) {
+                const data = await GM_getValue(name, null);
+                if (!data || SecureStorage.isEncrypted(data)) continue;
+                await SecureStorage.set(name, data, key);
+                count++;
+            }
+            return count;
+        },
+
+        // Create the master password and encrypt everything stored so far
         async migrateToEncrypted(masterPassword) {
             debugLog('🔐 Starting credential migration to encrypted storage...');
-
-            // Use global CREDENTIAL_KEYS array for migration
-            const credentialKeys = CREDENTIAL_KEYS;
 
             // Set up master password (v2 config + session key)
             await MasterPasswordManager.setup(masterPassword);
@@ -1120,18 +1140,7 @@
             // Store in session
             await SessionManager.setSessionKey(key, config.salt);
 
-            let migratedCount = 0;
-
-            for (const credKey of credentialKeys) {
-                const data = await GM_getValue(credKey, null);
-
-                // Skip if already encrypted or doesn't exist
-                if (!data || SecureStorage.isEncrypted(data)) continue;
-
-                // Encrypt and store
-                await SecureStorage.set(credKey, data, key);
-                migratedCount++;
-            }
+            const migratedCount = await this.encryptPlaintext(key);
 
             debugLog(`✅ Migrated ${migratedCount} credential sets to encrypted storage`);
         },
@@ -1142,11 +1151,8 @@
             const isConfigured = await MasterPasswordManager.isConfigured();
             if (isConfigured) return false;
 
-            // Use global CREDENTIAL_KEYS array for migration check
-            // (Note: actual check below already uses CREDENTIAL_KEYS)
-
             // Check if any plaintext credentials exist
-            for (const key of CREDENTIAL_KEYS) {
+            for (const key of SECRET_KEYS) {
                 const data = await GM_getValue(key, null);
                 if (data && !SecureStorage.isEncrypted(data)) {
                     // Found plaintext data
@@ -1220,9 +1226,8 @@
             };
 
             skipButton.onclick = () => {
-                debugLog('⏭️ User skipped password prompt - AutoLogin disabled for this session');
+                debugLog('⏭️ User skipped the password prompt');
                 document.body.removeChild(overlay);
-                scriptActive = false; // Disable autologin for this session
                 resolve(false);
             };
 
@@ -1277,10 +1282,11 @@
                         let retries = 0;
                         const maxRetries = 30; // Wait up to 3 seconds
                         let fullyReady = false;
+                        const expectCache = await hasStoredSecrets();
 
                         while (retries < maxRetries) {
                             const retrievedKey = await SessionManager.getSessionKey();
-                            const cacheActive = await CredentialCache.hasAny();
+                            const cacheActive = !expectCache || await CredentialCache.hasAny();
 
                             if (retrievedKey && cacheActive) {
                                 debugLog('✅ Session fully verified - password set successfully');
@@ -1332,6 +1338,7 @@
                             }
                             const key = CryptoModule.deriveKey(password, config.salt, config.iterations || PBKDF2_ITERATIONS);
                             await SessionManager.setSessionKey(key, config.salt);
+                            await MigrationManager.encryptPlaintext(key);
 
                             // Proactively cache all credentials
                             debugLog('🔓 Unlocked! Caching all credentials...');
@@ -1343,10 +1350,11 @@
                             let retries = 0;
                             const maxRetries = 30; // Wait up to 3 seconds
                             let fullyReady = false;
+                            const expectCache = await hasStoredSecrets();
 
                             while (retries < maxRetries) {
                                 const retrievedKey = await SessionManager.getSessionKey();
-                                const cacheActive = await CredentialCache.hasAny();
+                                const cacheActive = !expectCache || await CredentialCache.hasAny();
 
                                 if (retrievedKey && cacheActive) {
                                     debugLog('✅ Session fully verified - key and cache ready');
@@ -1435,6 +1443,7 @@
 
     // Initialize security on page load
     let securityInitialized = false;
+    let promptSkipped = false; // The user chose Skip: no automatic login on this page
     async function initializeSecurity() {
         if (securityInitialized) return true;
 
@@ -1478,6 +1487,7 @@
                 // Show first-time setup (with cross-tab coordination)
                 const unlocked = await showPasswordPromptWithCoordination(true);
                 securityInitialized = true;
+                promptSkipped = !unlocked;
                 if (unlocked) {
                     SecurityState.markReady();
                 }
@@ -1492,6 +1502,7 @@
             // Master password configured, prompt to unlock (with cross-tab coordination)
             const unlocked = await showPasswordPromptWithCoordination(false);
             securityInitialized = true;
+            promptSkipped = !unlocked;
             if (unlocked) {
                 SecurityState.markReady();
             }
@@ -3062,312 +3073,6 @@
         }
     `;
 
-        const settingsHTMLBody = `
-        <div class="container">
-            <h1>AutoLogin Multi-Device Settings</h1>
-            <p>Manage the usernames and passwords for each device category. The script will try passwords in the order they are listed.</p>
-            <div id="settings-form"></div>
-            <div id="subnet-config-section">
-                <div id="subnet-config-container"></div>
-            </div>
-            <div id="save-status"></div>
-        </div>
-    `;
-
-        const settingsJS = `
-        (function() {
-            'use strict';
-    // Production mode - set to true for debugging
-    const DEBUG = false;
-    const debugLog = DEBUG ? console.log.bind(console) : () => {};
-
-
-            // Using global DEVICE_CATEGORIES
-
-            // Add dark mode setting
-            const DARK_MODE_OPTIONS = [
-                { value: 'system', label: 'System Default' },
-                { value: 'light', label: 'Light Mode' },
-                { value: 'dark', label: 'Dark Mode' }
-            ];
-
-            const settingsForm = document.getElementById('settings-form');
-            const saveStatus = document.getElementById('save-status');
-
-            async function loadSettings() {
-                // Add dark mode setting first
-                const darkModeDiv = document.createElement('div');
-                darkModeDiv.className = 'device-category';
-
-                const currentDarkMode = await GM_getValue('darkModeSetting', 'system');
-
-                let optionsHtml = '';
-                DARK_MODE_OPTIONS.forEach(option => {
-                    const selected = option.value === currentDarkMode ? 'selected' : '';
-                    optionsHtml += '<option value="' + option.value + '" ' + selected + '>' + option.label + '</option>';
-                });
-
-                darkModeDiv.innerHTML =
-                    '<h2>Theme Settings</h2>' +
-                    '<label for="dark-mode-select">Preferred Theme</label>' +
-                    '<select id="dark-mode-select">' +
-                        optionsHtml +
-                    '</select>' +
-                    '<p class="theme-note">Note: Theme toggle is supported on Wave devices (MLO5/MLO6) and Ubiquiti gen3 devices (AF60, AF60-LR).</p>';
-
-                settingsForm.appendChild(darkModeDiv);
-
-                // Add event listener for dark mode selection
-                document.getElementById('dark-mode-select').addEventListener('change', async function() {
-                    await GM_setValue('darkModeSetting', this.value);
-                    showSaveStatus('Theme preference saved!');
-                });
-
-                // Helper functions for password management
-                function renderPasswords(listElement, categoryKey, passwords, pairs = []) {
-                    listElement.innerHTML = '';
-
-                    // Render regular passwords
-                    passwords.forEach((password, index) => {
-                        const li = document.createElement('li');
-                        const label = document.createElement('span');
-                        label.textContent = 'Password: ' + password;
-                        const deleteBtn = document.createElement('button');
-                        deleteBtn.className = 'delete-btn';
-                        deleteBtn.textContent = 'Delete';
-                        deleteBtn.dataset.type = 'password';
-                        deleteBtn.dataset.index = String(index);
-                        li.append(label, document.createTextNode(' '), deleteBtn);
-                        listElement.appendChild(li);
-                    });
-
-                    // Render username:password pairs
-                    pairs.forEach((pair, index) => {
-                        const li = document.createElement('li');
-                        const label = document.createElement('span');
-                        label.textContent = 'Pair: ' + pair.username + ':' + pair.password;
-                        const deleteBtn = document.createElement('button');
-                        deleteBtn.className = 'delete-btn';
-                        deleteBtn.textContent = 'Delete';
-                        deleteBtn.dataset.type = 'pair';
-                        deleteBtn.dataset.index = String(index);
-                        li.append(label, document.createTextNode(' '), deleteBtn);
-                        listElement.appendChild(li);
-                    });
-
-                    listElement.querySelectorAll('.delete-btn').forEach(button => {
-                        button.addEventListener('click', (e) => {
-                            const type = e.target.dataset.type;
-                            const index = parseInt(e.target.dataset.index, 10);
-                            if (type === 'password') {
-                                deletePassword(categoryKey, index);
-                            } else if (type === 'pair') {
-                                deleteUsernamePasswordPair(categoryKey, index);
-                            }
-                        });
-                    });
-                }
-
-                async function addPassword(categoryKey) {
-                    const usernameInput = document.getElementById('username-' + categoryKey);
-                    const passwordInput = document.getElementById('password-' + categoryKey);
-                    const newPassword = passwordInput.value;
-
-                    let savedData = await SecureStorage.get(categoryKey);
-                    if (!savedData) {
-                        savedData = { username: DEVICE_CATEGORIES[categoryKey].username, passwords: [], pairs: [] };
-                    }
-                    if (usernameInput) {
-                        savedData.username = usernameInput.value || DEVICE_CATEGORIES[categoryKey].username;
-                    }
-
-                    if (newPassword && typeof newPassword === 'string' && newPassword.trim().length > 0) {
-                        if (!savedData.passwords) savedData.passwords = [];
-                        if (!Array.isArray(savedData.passwords)) {
-                            console.error('CRITICAL: savedData.passwords is not an array! type=' + typeof savedData.passwords);
-                            savedData.passwords = [];
-                        }
-                        const trimmedPassword = newPassword.trim();
-                        if (!savedData.passwords.includes(trimmedPassword)) {
-                            savedData.passwords.push(trimmedPassword);
-                            await SecureStorage.set(categoryKey, savedData);
-                            const passwordList = document.getElementById('password-list-' + categoryKey);
-                            renderPasswords(passwordList, categoryKey, savedData.passwords, savedData.pairs || []);
-                            passwordInput.value = '';
-                            showSaveStatus('Password added!');
-                        } else {
-                            showSaveStatus('Password already exists!');
-                        }
-                    } else {
-                        showSaveStatus('Please enter a valid password!');
-                    }
-                }
-
-                async function deletePassword(categoryKey, index) {
-                    let savedData = await SecureStorage.get(categoryKey);
-                    if (savedData && savedData.passwords) {
-                        // Defensive: Ensure passwords is an array before splice
-                        if (!Array.isArray(savedData.passwords)) {
-                            console.error('❌ Cannot delete - passwords is not an array:', typeof savedData.passwords);
-                            savedData.passwords = [];
-                        } else {
-                            savedData.passwords.splice(index, 1);
-                        }
-                        await SecureStorage.set(categoryKey, savedData);
-                        const passwordList = document.getElementById('password-list-' + categoryKey);
-                        renderPasswords(passwordList, categoryKey, savedData.passwords || [], savedData.pairs || []);
-                        showSaveStatus('Password deleted!');
-                    }
-                }
-
-                async function addUsernamePasswordPair(categoryKey) {
-                    const pairUsernameInput = document.getElementById('pair-username-' + categoryKey);
-                    const pairPasswordInput = document.getElementById('pair-password-' + categoryKey);
-                    const newUsername = pairUsernameInput.value;
-                    const newPassword = pairPasswordInput.value;
-
-                    if (newUsername && newPassword) {
-                        let savedData = await SecureStorage.get(categoryKey);
-                        if (!savedData) {
-                            savedData = { username: DEVICE_CATEGORIES[categoryKey].username, passwords: [], pairs: [] };
-                        }
-                        if (!savedData.pairs) savedData.pairs = [];
-                        // Defensive: Ensure pairs is an array
-                        if (!Array.isArray(savedData.pairs)) {
-                            console.error('CRITICAL: savedData.pairs is not an array! type=' + typeof savedData.pairs);
-                            savedData.pairs = [];
-                        }
-
-                        const pairExists = savedData.pairs.some(p => p.username === newUsername && p.password === newPassword);
-                        if (!pairExists) {
-                            savedData.pairs.push({ username: newUsername, password: newPassword });
-                            await SecureStorage.set(categoryKey, savedData);
-                            const passwordList = document.getElementById('password-list-' + categoryKey);
-                            renderPasswords(passwordList, categoryKey, savedData.passwords || [], savedData.pairs);
-                            pairUsernameInput.value = '';
-                            pairPasswordInput.value = '';
-                            showSaveStatus('Username:Password pair added!');
-                        } else {
-                            showSaveStatus('This pair already exists!');
-                        }
-                    }
-                }
-
-                async function deleteUsernamePasswordPair(categoryKey, index) {
-                    let savedData = await SecureStorage.get(categoryKey);
-                    if (savedData && savedData.pairs) {
-                        // Defensive: Ensure pairs is an array before splice
-                        if (!Array.isArray(savedData.pairs)) {
-                            console.error('❌ Cannot delete - pairs is not an array:', typeof savedData.pairs);
-                            savedData.pairs = [];
-                        } else {
-                            savedData.pairs.splice(index, 1);
-                        }
-                        await SecureStorage.set(categoryKey, savedData);
-                        const passwordList = document.getElementById('password-list-' + categoryKey);
-                        renderPasswords(passwordList, categoryKey, savedData.passwords || [], savedData.pairs || []);
-                        showSaveStatus('Pair deleted!');
-                    }
-                }
-
-                // Then add device categories
-                for (const key in DEVICE_CATEGORIES) {
-                    const category = DEVICE_CATEGORIES[key];
-                    let savedData = await SecureStorage.get(key);
-                    if (!savedData) {
-                        savedData = { username: category.username, passwords: category.defaultPasswords || [], pairs: [] };
-                    }
-
-                    const categoryDiv = document.createElement('div');
-                    categoryDiv.className = 'device-category';
-
-                    categoryDiv.innerHTML =
-                        '<h2>' + key.replace('_', ' ') + '</h2>' +
-                        '<label for="username-' + key + '">Username</label>' +
-                        '<input type="text" id="username-' + key + '" value="' + savedData.username + '">' +
-                        '<label for="password-' + key + '">Add New Password</label>' +
-                        '<input type="password" id="password-' + key + '" placeholder="Enter new password">' +
-                        '<button id="add-btn-' + key + '">Add Password</button>' +
-                        '<ul class="password-list" id="password-list-' + key + '"></ul>';
-
-                    // Special handling for Linksys Velop - add SmartWiFi toggle and credentials
-                    if (key === 'LinksysVelop') {
-                        const useSmartWiFi = await GM_getValue('LinksysVelop_useSmartWiFi', false);
-                        const smartWiFiData = await GM_getValue('LinksysVelop_smartwifi', { email: '', password: '' });
-
-                        categoryDiv.innerHTML +=
-                            '<div class="linksys-smartwifi-section" style="margin-top: 20px; padding-top: 20px; border-top: 1px solid #ccc;">' +
-                                '<h3 style="font-size: 1.1em; margin-bottom: 10px;">SmartWiFi Cloud Login</h3>' +
-                                '<label style="display: flex; align-items: center; margin-bottom: 15px;">' +
-                                    '<input type="checkbox" id="linksys-use-smartwifi" ' + (useSmartWiFi ? 'checked' : '') + ' style="margin-right: 10px;">' +
-                                    'Use SmartWiFi Cloud Login (instead of local account)' +
-                                '</label>' +
-                                '<div id="smartwifi-credentials" style="' + (useSmartWiFi ? '' : 'display: none;') + '">' +
-                                    '<label for="smartwifi-email">SmartWiFi Email</label>' +
-                                    '<input type="email" id="smartwifi-email" value="' + (smartWiFiData.email || '') + '" placeholder="your.email@example.com">' +
-                                    '<label for="smartwifi-password">SmartWiFi Password</label>' +
-                                    '<input type="password" id="smartwifi-password" value="' + (smartWiFiData.password || '') + '" placeholder="Your SmartWiFi password">' +
-                                    '<button id="save-smartwifi-btn" style="margin-top: 10px;">Save SmartWiFi Credentials</button>' +
-                                '</div>' +
-                                '<p style="font-size: 0.9em; color: #666; margin-top: 10px;">' +
-                                    '<strong>Note:</strong> Regular passwords above are for Linksys Now models (password-only). ' +
-                                    'Username:Password pairs are for local account login on SmartWiFi models. ' +
-                                    'SmartWiFi credentials are for cloud login on SmartWiFi models.' +
-                                '</p>' +
-                            '</div>';
-                    }
-
-                    settingsForm.appendChild(categoryDiv);
-
-                    const passwordList = document.getElementById('password-list-' + key);
-                    renderPasswords(passwordList, key, savedData.passwords || [], savedData.pairs || []);
-
-                    document.getElementById('add-btn-' + key).addEventListener('click', () => addPassword(key));
-
-                    // Add event listeners for Linksys SmartWiFi toggle
-                    if (key === 'LinksysVelop') {
-                        const toggleCheckbox = document.getElementById('linksys-use-smartwifi');
-                        const credentialsDiv = document.getElementById('smartwifi-credentials');
-
-                        toggleCheckbox.addEventListener('change', async function() {
-                            await GM_setValue('LinksysVelop_useSmartWiFi', this.checked);
-                            credentialsDiv.style.display = this.checked ? '' : 'none';
-                            showSaveStatus('SmartWiFi mode ' + (this.checked ? 'enabled' : 'disabled'));
-                        });
-
-                        document.getElementById('save-smartwifi-btn').addEventListener('click', async function() {
-                            const email = document.getElementById('smartwifi-email').value;
-                            const password = document.getElementById('smartwifi-password').value;
-
-                            if (!email || !password) {
-                                showSaveStatus('Please enter both email and password');
-                                return;
-                            }
-
-                            await GM_setValue('LinksysVelop_smartwifi', {
-                                email: email,
-                                password: password
-                            });
-                            showSaveStatus('SmartWiFi credentials saved!');
-                        });
-                    }
-                }
-            }
-
-            // Password management functions hoisted to line ~2266
-
-            function showSaveStatus(message) {
-                saveStatus.textContent = message;
-                saveStatus.className = 'success autologin-visible';
-                setTimeout(() => {
-                    saveStatus.classList.remove('autologin-visible');
-                }, 3000);
-            }
-
-            loadSettings();
-        })();
-    `;
-
         async function openSettingsPage() {
             try {
                 console.log('🔧 Opening settings page...');
@@ -3546,6 +3251,17 @@
                     }, 3000);
                 }
 
+                // Save one record, or say why nothing was saved
+                async function saveRecord(key, data) {
+                    try {
+                        await SecureStorage.set(key, data);
+                        return true;
+                    } catch (e) {
+                        showSaveStatus('❌ ' + e.message);
+                        return false;
+                    }
+                }
+
                 function renderPasswords(listElement, categoryKey, passwords, pairs = []) {
                     listElement.innerHTML = '';
 
@@ -3673,7 +3389,7 @@
                         const trimmedPassword = newPassword.trim();
                         if (!savedData.passwords.includes(trimmedPassword)) {
                             savedData.passwords.push(trimmedPassword);
-                            await SecureStorage.set(categoryKey, savedData);
+                            if (!(await saveRecord(categoryKey, savedData))) return;
                             const passwordList = document.getElementById('password-list-' + categoryKey);
                             renderPasswords(passwordList, categoryKey, savedData.passwords, savedData.pairs || []);
                             passwordInput.value = '';
@@ -3714,7 +3430,7 @@
                         } else {
                             savedData.passwords.splice(index, 1);
                         }
-                        await SecureStorage.set(categoryKey, savedData);
+                        if (!(await saveRecord(categoryKey, savedData))) return;
                         const passwordList = document.getElementById('password-list-' + categoryKey);
                         renderPasswords(passwordList, categoryKey, savedData.passwords || [], savedData.pairs || []);
                         showSaveStatus('Password deleted!');
@@ -3744,7 +3460,7 @@
                             const pairExists = savedData.pairs.some(p => p.username === newUsername && p.password === newPassword);
                             if (!pairExists) {
                                 savedData.pairs.push({ username: newUsername, password: newPassword });
-                                await SecureStorage.set(categoryKey, savedData);
+                                if (!(await saveRecord(categoryKey, savedData))) return;
                                 const passwordList = document.getElementById('password-list-' + categoryKey);
                                 renderPasswords(passwordList, categoryKey, savedData.passwords || [], savedData.pairs);
                                 pairInput.value = '';
@@ -3788,7 +3504,7 @@
                         } else {
                             savedData.pairs.splice(index, 1);
                         }
-                        await SecureStorage.set(categoryKey, savedData);
+                        if (!(await saveRecord(categoryKey, savedData))) return;
                         const passwordList = document.getElementById('password-list-' + categoryKey);
                         renderPasswords(passwordList, categoryKey, savedData.passwords || [], savedData.pairs || []);
                         showSaveStatus('Pair deleted!');
@@ -4159,7 +3875,7 @@
                         // Special handling for Linksys Velop - add SmartWiFi toggle and credentials
                         if (key === 'LinksysVelop') {
                             const useSmartWiFi = await GM_getValue('LinksysVelop_useSmartWiFi', false);
-                            const smartWiFiData = await GM_getValue('LinksysVelop_smartwifi', { email: '', password: '' });
+                            const smartWiFiData = (await SecureStorage.get(SMARTWIFI_KEY)) || { email: '', password: '' };
 
                             const smartWiFiSection = document.createElement('div');
                             smartWiFiSection.className = 'linksys-smartwifi-section autologin-subsection';
@@ -4234,11 +3950,9 @@
                                     return;
                                 }
 
-                                await GM_setValue('LinksysVelop_smartwifi', {
-                                    email: email,
-                                    password: password
-                                });
-                                showSaveStatus('SmartWiFi credentials saved!');
+                                if (await saveRecord(SMARTWIFI_KEY, { email: email, password: password })) {
+                                    showSaveStatus('SmartWiFi credentials saved!');
+                                }
                             });
                         }
 
@@ -4477,7 +4191,7 @@
                                         : []
                                 };
                                 if (entry.key === 'LinksysVelop') {
-                                    const smartwifi = await GM_getValue('LinksysVelop_smartwifi', null);
+                                    const smartwifi = await SecureStorage.get(SMARTWIFI_KEY);
                                     if (smartwifi && (smartwifi.email || smartwifi.password)) {
                                         devices[entry.key].smartwifi = { email: smartwifi.email || '', password: smartwifi.password || '' };
                                     }
@@ -5073,7 +4787,7 @@
 
         let attemptIndex = 0;
         let deviceType = null;
-        let scriptActive = true;
+        let scriptActive = !promptSkipped;
         let loginSuccess = false;
         let detectionComplete = false;
         let sessionKey = ''; // To track session-specific attempt index
@@ -7635,7 +7349,7 @@
 
                 if (useSmartWiFi) {
                     // Using SmartWiFi cloud login - load SmartWiFi credentials
-                    const smartWiFiData = await GM_getValue('LinksysVelop_smartwifi', { email: '', password: '' });
+                    const smartWiFiData = (await SecureStorage.get(SMARTWIFI_KEY)) || { email: '', password: '' };
 
                     if (!smartWiFiData.email || !smartWiFiData.password) {
                         debugLog('❌ SmartWiFi mode enabled but credentials not configured');
